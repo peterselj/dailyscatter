@@ -1,11 +1,11 @@
-import * as T from './time.js?v=202611262309';
-import * as G from './game.js?v=202611262309';
-import { scoreDay, scoreWeek, hasPlayed, matchKey } from './scoring.js?v=202611262309';
-import { FAMILY_CODE_SHA256, ADMIN_CODE_SHA256, ASSISTED_PLAYERS } from './config.js?v=202611262309';
-import { PLAYTEST, exitPlaytest } from './mode.js?v=202611262309';
-import { resultsText } from './share.js?v=202611262309';
-import { highlights, streaks, hallOfFame } from './stats.js?v=202611262309';
-import { specialRules, letterShort, letterWords, promptCount, timerFor } from './prompts.js?v=202611262309';
+import * as T from './time.js?v=202612011147';
+import * as G from './game.js?v=202612011147';
+import { scoreDay, scoreWeek, hasPlayed, matchKey } from './scoring.js?v=202612011147';
+import { FAMILY_CODE_SHA256, ADMIN_CODE_SHA256, ASSISTED_PLAYERS } from './config.js?v=202612011147';
+import { PLAYTEST, exitPlaytest } from './mode.js?v=202612011147';
+import { resultsText } from './share.js?v=202612011147';
+import { highlights, streaks, hallOfFame } from './stats.js?v=202612011147';
+import { specialRules, letterShort, letterWords, promptCount, timerFor } from './prompts.js?v=202612011147';
 
 // The letter tile. Days with more than one letter ("M/L") get a smaller font.
 const letterTile = (day, cls = '') => {
@@ -119,13 +119,16 @@ if (new URLSearchParams(location.search).has('v')) history.replaceState(null, ''
 const AS = document.documentElement.dataset.as || null; // e.g. "kenny" on kenny.html
 const S = {
   names: {}, // player id -> name, for "waiting on Emily, Dylan"
-  famOk: store.get('ds.fam') === true,
+  // In: entered the family code on this phone, and the database has it (js/auth.js, firestore.rules).
+  famOk: store.get('ds.fam') === true && G.hasJoined(),
   me: store.get('ds.me'), // { id, name }
   admin: store.get('ds.admin') === true,
   today: G.todayId(),
   loaded: false,
   error: null,
 };
+
+G.setIdentity({ pid: S.me?.id, isAdmin: S.admin });
 
 // The player whose card this device plays from the Today screen.
 const helped = AS ? G.assistedById(AS) : null;
@@ -264,8 +267,13 @@ async function renderGate() {
 async function submitCode(form) {
   const code = form.code.value;
   if ((await sha256(code)) !== FAMILY_CODE_SHA256) { toast('That’s not the family code.'); return; }
+  // The database checks the code too. A phone that already knows who it is goes straight in.
+  try { await G.join(code, S.me?.id); } catch (e) { fail(e); return; }
   S.famOk = true;
   store.set('ds.fam', true);
+  // Admin mode needs the admin code again on a newly joined phone (the database checks it too).
+  S.admin = false; store.del('ds.admin');
+  G.setIdentity({ pid: S.me?.id, isAdmin: false });
   render();
 }
 
@@ -281,10 +289,14 @@ async function choosePlayer(name, existingId = null) {
     if (same) id = same[0];
   }
   if (G.assistedById(id)) { toast(`${name} plays from their own page. Ask whoever helps them!`); return; }
+  try {
+    if (!G.names[id]) { await G.savePlayer(id, name); G.names[id] = name; }
+    await G.linkPlayer(id);
+  } catch (e) { fail(e); return; }
   if (G.names[id]) name = G.names[id];
-  else { try { await G.savePlayer(id, name); G.names[id] = name; } catch (e) { fail(e); return; } }
   S.me = { id, name };
   store.set('ds.me', S.me);
+  G.setIdentity({ pid: id, isAdmin: S.admin });
   go('#/');
 }
 
@@ -540,15 +552,20 @@ async function renderPlay(pid, name, assisted) {
     day = G.days[today] ?? await G.loadDay(today);
     if (G.isRevealed(today)) { toast('Today’s cards are locked.'); go('#/'); return; }
     const isNew = !day;
-    if (!day) day = await G.rollDay(today, AS ? helped.name : S.me.name);
-    card = day.cards?.[pid];
+    card = day?.cards?.[pid];
     const fresh = !card?.startedAt || card.skipped;
     if (!assisted && card?.startedAt && !G.cardOpen(card, today)) { go('#/'); return; }
     if (fresh) {
-      const reveal = rollAnimation(day, isNew);
-      card = await G.startCard(today, pid, name, { assisted, delayMs: assisted ? 0 : 1300 });
+      // The letter is only readable once the card has started (firestore.rules), so the
+      // tile spins until the start (and, for the first player, the roll) is saved.
+      const starting = G.startCard(today, pid, name, { assisted, delayMs: assisted ? 0 : 1300, rollerName: AS ? helped.name : S.me.name });
+      const reveal = rollAnimation(starting.then(() => G.days[today]), isNew);
+      reveal.catch(() => {}); // a failed start is reported below
+      card = await starting;
       await reveal;
       day = G.days[today];
+    } else if (!day?.prompts) {
+      day = await G.loadDay(today);
     }
   } catch (e) {
     fail(e);
@@ -558,8 +575,7 @@ async function renderPlay(pid, name, assisted) {
   playCard(day, pid, card, { assisted, name });
 }
 
-function rollAnimation(day, rolling) {
-  const letter = letterShort(day);
+function rollAnimation(dayPromise, rolling) {
   const ov = document.createElement('div');
   ov.className = 'roll';
   ov.innerHTML = `<p>${rolling ? 'Rolling today’s letter…' : 'Today’s letter is…'}</p><div class="letter-tile xl spin">?</div>`;
@@ -567,14 +583,16 @@ function rollAnimation(day, rolling) {
   const tile = $('.letter-tile', ov);
   const pool = 'ABCDEFGHIJKLMNOPRSTW';
   const iv = setInterval(() => { tile.textContent = pool[Math.floor(Math.random() * pool.length)]; }, 70);
-  return new Promise((res) => setTimeout(() => {
+  const sleep = new Promise((r) => setTimeout(r, 1100));
+  return Promise.all([dayPromise, sleep]).then(([day]) => new Promise((res) => {
+    const letter = letterShort(day);
     clearInterval(iv);
     tile.textContent = letter;
     if (letter.length > 1) tile.classList.add('duo');
     tile.classList.remove('spin');
     tile.classList.add('land');
     setTimeout(() => { ov.classList.add('out'); setTimeout(() => ov.remove(), 250); res(); }, 650);
-  }, 1100));
+  }), (e) => { clearInterval(iv); ov.remove(); throw e; });
 }
 
 // Saves answers as you type, retries when offline, and keeps a local backup.
@@ -757,7 +775,7 @@ function playCard(day, pid, card, { assisted = false, name = '' } = {}) {
     $('.play', app)?.classList.add('over');
     if (tEl) tEl.textContent = '0:00';
     const fields = { answers: answers.slice() };
-    if (why === 'early') fields.doneAt = Date.now();
+    fields.doneAt = Date.now(); // when this card ended (early, or the clock): firestore.rules locks it then
     saver.queue(fields, 0);
     const msg = { early: 'Locked in!', time: 'Time’s up! Answers locked.', reveal: 'Cards are locked for today.' }[why];
     $('.play-foot', app).innerHTML = `<p class="over-msg">${msg}</p><a class="btn primary big" href="#/">Done</a>`;
@@ -832,6 +850,11 @@ async function viewYesterday() {
 async function viewDay(id, { embedded = false, heading = '' } = {}) {
   if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(id)) return '<div class="card empty"><p>Day not found.</p></div>';
   const day = G.days[id] !== undefined && embedded ? G.days[id] : await G.loadDay(id);
+  // Results can come out early (everyone's done), but answers open to someone who
+  // hasn't played only at midnight (firestore.rules).
+  if (day && (day.sealed || Object.values(day.cards ?? {}).some((c) => c.hidden && c.startedAt && !c.skipped))) {
+    return `${embedded ? '' : `<h2 class="date">${esc(heading || T.dayLabel(id, true))}</h2>`}<div class="card empty"><p>Everyone else is done! Their answers open here at midnight, or as soon as you’ve played.</p></div>`;
+  }
   const top = embedded ? '' : heading
     ? `<h2 class="date">${esc(heading)} <span class="date-sub">${esc(T.dayLabel(id))}</span></h2>`
     : `<a class="back" href="#/week/${T.weekId(id)}">‹ Week of ${esc(T.monthDay(T.weekId(id)))}</a><h2 class="date">${esc(T.dayLabel(id, true))}</h2>`;
@@ -1189,8 +1212,7 @@ document.addEventListener('click', async (e) => {
       const p = G.assistedById(el.dataset.pid);
       el.disabled = true;
       try {
-        if (!G.days[S.today]) await G.rollDay(S.today, AS ? p.name : S.me.name);
-        await G.setSkipped(S.today, p.id, p.name, act === 'skip');
+        await G.setSkipped(S.today, p.id, p.name, act === 'skip', { rollerName: AS ? p.name : S.me.name });
       } catch (err) { fail(err); }
       render();
       break;
@@ -1258,7 +1280,9 @@ document.addEventListener('submit', async (e) => {
   if (kind === 'name') await choosePlayer(form.name.value);
   if (kind === 'admin') {
     if ((await sha256(form.code.value)) !== ADMIN_CODE_SHA256) { toast('Wrong admin code.'); return; }
-    S.admin = true; store.set('ds.admin', true); closeSheet(); render(); toast('Admin mode on.');
+    try { await G.becomeAdmin(form.code.value); } catch (err) { fail(err); return; }
+    S.admin = true; store.set('ds.admin', true); G.setIdentity({ pid: S.me?.id, isAdmin: true });
+    closeSheet(); render(); toast('Admin mode on.');
   }
 });
 

@@ -13,8 +13,8 @@
     "poster": "node tests/poster.mjs",
     "screens": "node tests/readme-screens.mjs",
     "doctor": "node tools/doctor.mjs",
-    "test:rules": "npx -y firebase-tools@14 emulators:exec --only firestore --project dailyscatter-f0771 \"node --test tests/rules.test.mjs\"",
-    "clock-check": "node tools/clock-check.mjs"
+    "test:rules": "npx -y firebase-tools@14 emulators:exec --only firestore --project dailyscatter-f0771 \"node tests/load-test-rules.mjs && node --test tests/rules.test.mjs\"",
+    "test:live": "npx -y firebase-tools@14 emulators:exec --only firestore,auth --project dailyscatter-f0771 \"node tests/live-smoke.mjs\""
   },
   "license": "MIT"
 }

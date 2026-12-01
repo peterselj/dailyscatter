@@ -18,6 +18,7 @@ It knows the house rules and the results the family can already see (yesterday's
    - `GREEN_API_URL`, `GREEN_API_INSTANCE`, `GREEN_API_TOKEN`: the same three values you gave GitHub (they're in the GREEN-API console)
    - `WHATSAPP_CHAT_ID`: the group's id, the same value as the GitHub secret
    - `WEBHOOK_KEY`: make up a long random word (letters and numbers)
+   - `FAMILY_CODE` and `ADMIN_CODE`: the game's two codes. The database only lets family in, so Sheabot joins like a phone each time it looks at the results (with admin rights, to see everyone's answers), then leaves.
 4. **Test the AI:** in the Editor, choose `sheabotTest` in the toolbar and click **Run**. Approve the permissions. The Execution log should show a ruling on "fruit salad".
 5. **Deploy it:** **Deploy → New deployment** → type **Web app** → Execute as **Me**, Who has access **Anyone** → **Deploy**. Copy the **Web app URL** (it ends in `/exec`) and add it as one more Script Property, `WEBAPP_URL`.
 6. **Connect it:** run `sheabotConnect` from the Editor. Wait about five minutes, then say "Sheabot, are you there?" in the group.

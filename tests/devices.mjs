@@ -70,8 +70,11 @@ const layout = (page) => page.evaluate(() => {
 
 for (const [label, device] of PHONES) {
   const slug = label.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
-  // Fresh Friday for each phone.
-  await fetch(`${BASE}/__mock/v1/projects/x/databases/(default)/documents/days/2026-11-06`, { method: 'DELETE' });
+  // Fresh Friday for each phone: the day, its letter, cards and answers.
+  const all = await (await fetch(`${BASE}/__mock/dump`)).json();
+  for (const k of Object.keys(all).filter((k) => k === 'days/2026-11-06' || k.startsWith('days/2026-11-06/'))) {
+    await fetch(`${BASE}/__mock/v1/projects/x/databases/(default)/documents/${k}`, { method: 'DELETE' });
+  }
   const ctx = await browser.newContext({ ...device, deviceScaleFactor: 2, baseURL: BASE, colorScheme: 'dark', storageState: users.Josh });
   await ctx.clock.install({ time: ET('2026-11-06', '08:00') });
   const p = await ctx.newPage();

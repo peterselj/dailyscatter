@@ -18,6 +18,9 @@
 //   GREEN_API_TOKEN
 //   WHATSAPP_CHAT_ID    the Daily Scatter group's id (ends in @g.us)
 //   WEBHOOK_KEY         any long random word; keeps strangers from calling this
+//   FAMILY_CODE, ADMIN_CODE  the game's two codes: the database lets only family in
+//                       (firestore.rules), so to read results Sheabot signs in as a
+//                       temporary family member with admin rights, then deletes it
 //   WEBAPP_URL          this script's web app URL (ends in /exec), set after deploying
 // Optional: GEMINI_MODEL (default gemini-flash-lite-latest), SHEABOT_STYLE (extra
 // instructions for how Sheabot talks and rules).
@@ -42,6 +45,7 @@ var SHEA = {
   HELPERS: ['kenny'], // ids from ASSISTED_PLAYERS: they never hold up the day's results
 };
 SHEA.FIRESTORE = 'https://firestore.googleapis.com/v1/projects/' + SHEA.PROJECT_ID + '/databases/(default)/documents';
+SHEA.AUTH = 'https://identitytoolkit.googleapis.com/v1/accounts:';
 
 function sheaProps_() {
   return PropertiesService.getScriptProperties().getProperties();
@@ -147,21 +151,24 @@ function sheaQuestion_(msg, context) {
 // The latest results the family can already see. Never includes a day that isn't out yet.
 function sheaGameContext_(now) {
   try {
+    sheaSignIn_(sheaProps_());
     var today = sheaDayId_(now);
     var yesterday = sheaDayId_(now - 86400000);
     var names = {};
     (sheaList_('players') || []).forEach(function (p) { if (p.data.name) names[p.id] = p.data.name; });
     var family = ((sheaGet_('meta/family') || {}).members || []).filter(function (id) { return SHEA.HELPERS.indexOf(id) < 0; });
     var out = [];
-    var todayDoc = sheaGet_('days/' + today);
+    var todayDoc = sheaDay_(today);
     if (todayDoc && sheaEveryoneDone_(todayDoc, family, now)) out.push(sheaDescribeDay_('Today', today, todayDoc, names));
     else out.push('Today (' + today + '): results are not out yet. Today\'s letter, categories and answers are secret; do not discuss them.');
-    var yDoc = sheaGet_('days/' + yesterday);
+    var yDoc = sheaDay_(yesterday);
     if (yDoc) out.push(sheaDescribeDay_('Yesterday', yesterday, yDoc, names));
     return 'What the family can see right now:\n\n' + out.join('\n\n');
   } catch (err) {
     console.error(err);
     return '(The game\'s results could not be loaded right now. Rule on what the message itself says.)';
+  } finally {
+    sheaSignOut_();
   }
 }
 
@@ -193,16 +200,74 @@ function sheaDayId_(ms) {
   return new Date(ms).toLocaleDateString('en-CA', { timeZone: SHEA.TIME_ZONE }); // YYYY-MM-DD in the game's time zone
 }
 
+// --- Signing in ------------------------------------------------------------------------
+// A fresh anonymous Firebase account, joined with the family code and the admin
+// code (so it can read everyone's answers), deleted again when Sheabot is done.
+
+var sheaAuth_ = null; // { token, uid } while signed in
+
+function sheaSignIn_(props) {
+  sheaAuth_ = null;
+  if (!props.FAMILY_CODE) return; // not set up: the database will refuse the reads
+  var res = UrlFetchApp.fetch(SHEA.AUTH + 'signUp?key=' + SHEA.FIREBASE_KEY, {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify({ returnSecureToken: true }), muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) throw new Error('Sheabot could not sign in (' + res.getResponseCode() + '). Is Anonymous sign-in turned on in Firebase?');
+  var j = JSON.parse(res.getContentText());
+  sheaAuth_ = { token: j.idToken, uid: j.localId };
+  var norm = function (code) { return String(code).trim().toLowerCase(); };
+  var member = { code: { stringValue: norm(props.FAMILY_CODE) }, at: { integerValue: String(Date.now()) } };
+  if (props.ADMIN_CODE) { member.admin = { booleanValue: true }; member.adminCode = { stringValue: norm(props.ADMIN_CODE) }; }
+  var joined = UrlFetchApp.fetch(SHEA.FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + SHEA.FIREBASE_KEY, {
+    method: 'patch', contentType: 'application/json', payload: JSON.stringify({ fields: member }), headers: sheaHeaders_(), muteHttpExceptions: true,
+  });
+  if (joined.getResponseCode() !== 200) throw new Error('Sheabot could not join (' + joined.getResponseCode() + '). Check the FAMILY_CODE and ADMIN_CODE Script Properties.');
+}
+
+function sheaSignOut_() {
+  if (!sheaAuth_) return;
+  try {
+    UrlFetchApp.fetch(SHEA.FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + SHEA.FIREBASE_KEY, { method: 'delete', headers: sheaHeaders_(), muteHttpExceptions: true });
+    UrlFetchApp.fetch(SHEA.AUTH + 'delete?key=' + SHEA.FIREBASE_KEY, { method: 'post', contentType: 'application/json', payload: JSON.stringify({ idToken: sheaAuth_.token }), muteHttpExceptions: true });
+  } catch (err) {
+    console.error(err); // a leftover temporary account is harmless
+  }
+  sheaAuth_ = null;
+}
+
+function sheaHeaders_() {
+  return sheaAuth_ ? { Authorization: 'Bearer ' + sheaAuth_.token } : {};
+}
+
 // --- Firestore (read-only) ------------------------------------------------------------
 
+// A day in one shape whichever way it was saved: days played before private answers
+// keep everything in days/<id>; since then the letter, cards and answers are separate
+// (same as js/daydoc.js).
+function sheaDay_(id) {
+  var day = sheaGet_('days/' + id);
+  if (!day || typeof day.letter === 'string') return day;
+  var deal = sheaGet_('days/' + id + '/deal/card') || {};
+  var answers = {};
+  sheaList_('days/' + id + '/answers').forEach(function (a) { answers[a.id] = a.data.answers || []; });
+  day.letter = deal.letter;
+  day.prompts = deal.prompts || [];
+  day.cards = {};
+  sheaList_('days/' + id + '/cards').forEach(function (c) {
+    c.data.answers = answers[c.id] || [];
+    day.cards[c.id] = c.data;
+  });
+  return day;
+}
+
 function sheaGet_(path) {
-  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + path + '?key=' + SHEA.FIREBASE_KEY, { muteHttpExceptions: true });
+  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + path + '?key=' + SHEA.FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) return null;
   return sheaFields_(JSON.parse(res.getContentText()).fields);
 }
 
 function sheaList_(collection) {
-  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + collection + '?pageSize=100&key=' + SHEA.FIREBASE_KEY, { muteHttpExceptions: true });
+  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + collection + '?pageSize=100&key=' + SHEA.FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) return [];
   return (JSON.parse(res.getContentText()).documents || []).map(function (d) {
     return { id: d.name.slice(d.name.lastIndexOf('/') + 1), data: sheaFields_(d.fields) };
@@ -220,6 +285,7 @@ function sheaValue_(v) {
   if ('integerValue' in v) return Number(v.integerValue);
   if ('doubleValue' in v) return Number(v.doubleValue);
   if ('booleanValue' in v) return v.booleanValue;
+  if ('timestampValue' in v) return Date.parse(v.timestampValue);
   if ('arrayValue' in v) return (v.arrayValue.values || []).map(sheaValue_);
   if ('mapValue' in v) return sheaFields_(v.mapValue.fields);
   return null;

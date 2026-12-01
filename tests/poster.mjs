@@ -24,10 +24,12 @@ const dump = async () => (await fetch(`${BASE}/__mock/dump`)).json();
 const sent = async () => (await fetch(`${BASE}/__mock/sent`)).json();
 
 const WA = { GREEN_API_URL: `${BASE}/green`, GREEN_API_INSTANCE: '1101', GREEN_API_TOKEN: 'secret-token', WHATSAPP_CHAT_ID: '120363000000000000@g.us' };
+// Every run signs in as a temporary admin member (firestore.rules lets only family in).
+const SIGN_IN = { FAMILY_CODE: 'family', ADMIN_CODE: 'admin', AUTH_BASE: `${BASE}/__mock/auth/` };
 async function job(now, { env = WA, flags = [] } = {}) {
   try {
     const { stdout } = await run('node', ['tools/post-results.mjs', ...flags], {
-      env: { PATH: process.env.PATH, FIRESTORE_BASE: `${BASE}/__mock/v1/`, NOW: String(now), ...env },
+      env: { PATH: process.env.PATH, FIRESTORE_BASE: `${BASE}/__mock/v1/`, NOW: String(now), ...SIGN_IN, ...env },
     });
     return { out: stdout, code: 0 };
   } catch (e) {
@@ -255,6 +257,21 @@ try {
   assert.equal(r.code, 0, 'a GitHub hiccup on the check is not an alarm');
   assert.match(r.out, /Couldn't check on the Google clock just now/);
   ok('Watchdog: a scheduled run fails loudly if the Google clock has gone quiet');
+
+  // Days since private answers: letter, cards and answers are kept separately; the job reads them all.
+  await put('days/2026-11-22', { rolledBy: 'Josh', rolledAt: ET('2026-11-22', '09:00') });
+  await put('days/2026-11-22/deal/card', { letter: 'K', prompts });
+  for (const [pid, name, hhmm] of [['josh', 'Josh', '09:00'], ['z', 'Z', '10:00'], ['aly', 'Aly', '11:00']]) {
+    const { answers, ...timing } = done(name, '2026-11-22', hhmm, 'K');
+    await put(`days/2026-11-22/cards/${pid}`, timing);
+    await put(`days/2026-11-22/answers/${pid}`, { answers, updatedAt: 1 });
+  }
+  const n22 = (await sent()).length;
+  r = await job(ET('2026-11-22', '11:10'));
+  const last = (await sent()).slice(n22).map((m) => m.message).join('\n');
+  assert.match(last, /K1Josh/, `posted the new-layout day's answers:\n${r.out}`);
+  assert.ok(!Object.keys(await dump()).some((k) => k.startsWith('members/')), 'the temporary member left after the run');
+  ok('Days in the new layout (separate letter, cards and answers) post the same way, signed in');
 
   console.log('\nAll posting checks passed.');
 } catch (e) {

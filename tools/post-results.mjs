@@ -15,7 +15,10 @@
 //   GREEN_API_TOKEN     the instance token (apiTokenInstance)
 //   WHATSAPP_CHAT_ID    the family group's id, ending in @g.us (find it with --list-groups)
 //   WHATSAPP_TEST_CHAT_ID  optional: a test chat for --playtest (practice results never go to the family group)
-// Without them, the job runs as a dry run: it prints what it would post.
+//   FAMILY_CODE, ADMIN_CODE  the game's two codes: the database only lets family in
+//                       (firestore.rules), so each run signs in as a temporary family
+//                       member with admin rights, and deletes that account at the end
+// Without the WhatsApp ones, the job runs as a dry run: it prints what it would post.
 //
 // Flags:
 //   --dry-run      print what would be posted; change nothing
@@ -27,6 +30,7 @@ import { encFields, decFields } from '../js/codec.js';
 import * as T from '../js/time.js';
 import { scoreDay, scoreWeek, applyNames } from '../js/scoring.js';
 import { withSpecial } from '../js/prompts.js';
+import { assembleDay, isOldLayout } from '../js/daydoc.js';
 import { resultsText, weekText, nudgeText } from '../js/share.js';
 import { revealTime, postTime, inQuietHours, stillPlaying, QUIET_START } from '../js/reveal.js';
 
@@ -37,6 +41,7 @@ const NOW = env.NOW ? (Number(env.NOW) || Date.parse(env.NOW)) : Date.now();
 const APP_URL = env.APP_URL || SITE_URL;
 const API = (env.FIRESTORE_BASE || 'https://firestore.googleapis.com/v1/').replace(/\/?$/, '/');
 const ROOT = `projects/${FIREBASE.projectId}/databases/(default)/documents`;
+const AUTH = (env.AUTH_BASE || 'https://identitytoolkit.googleapis.com/v1/').replace(/\/?$/, '/');
 const GREEN = {
   url: (env.GREEN_API_URL || 'https://api.green-api.com').replace(/\/$/, ''),
   instance: env.GREEN_API_INSTANCE || '',
@@ -60,7 +65,7 @@ async function call(method, path, { query = [], body } = {}) {
   const qs = new URLSearchParams([['key', FIREBASE.apiKey], ...query]);
   const res = await fetch(`${API}${ROOT}/${path}?${qs}`, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: { ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) {
@@ -70,12 +75,55 @@ async function call(method, path, { query = [], body } = {}) {
   }
   return res.json();
 }
+// --- Signing in: a temporary family member, with admin rights (it reads everyone's answers) ---
+let bearer = null;
+let botUid = null;
+const norm = (code) => String(code).trim().toLowerCase(); // as the app hashes it
+async function signIn() {
+  if (!env.FAMILY_CODE) throw new Error('The FAMILY_CODE and ADMIN_CODE secrets are missing: the database only lets family in. Add them in GitHub: Settings > Secrets and variables > Actions.');
+  const res = await fetch(`${AUTH}accounts:signUp?key=${FIREBASE.apiKey}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ returnSecureToken: true }),
+  });
+  if (!res.ok) throw new Error(`Signing in failed: ${res.status} ${(await res.text()).slice(0, 200)}. Is Anonymous sign-in turned on (Firebase console > Authentication > Sign-in method)?`);
+  const j = await res.json();
+  bearer = j.idToken;
+  botUid = j.localId;
+  const member = { code: norm(env.FAMILY_CODE), at: NOW };
+  if (env.ADMIN_CODE) Object.assign(member, { admin: true, adminCode: norm(env.ADMIN_CODE) });
+  try { await put(`members/${botUid}`, member); } catch (e) {
+    throw new Error(`Joining failed (${e.status}): check the FAMILY_CODE and ADMIN_CODE secrets match the game's codes.`);
+  }
+}
+async function signOut() {
+  if (!bearer) return;
+  try { await call('DELETE', `members/${botUid}`); } catch { /* it's only a leftover membership */ }
+  try {
+    await fetch(`${AUTH}accounts:delete?key=${FIREBASE.apiKey}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken: bearer }) });
+  } catch { /* an unused anonymous account; harmless */ }
+}
+
 const cache = new Map();
 let renames = {}; // player id -> current name (admin renames)
+// A day in the app's shape, from either layout (js/daydoc.js).
+async function readDay(path, data) {
+  if (!data || isOldLayout(data) || !path.startsWith(`${C.days}/`) || path.split('/').length !== 2) return data;
+  const missing = (e) => { if (e.status === 404) return null; throw e; };
+  const [deal, cards, answers] = await Promise.all([
+    call('GET', `${path}/deal/card`).then((d) => decFields(d.fields), missing),
+    list(`${path}/cards`),
+    list(`${path}/answers`),
+  ]);
+  return assembleDay(data, {
+    deal,
+    cards: Object.fromEntries(cards.map((c) => [c.id, c.data])),
+    answers: Object.fromEntries(answers.map((a) => [a.id, a.data])),
+  });
+}
 async function get(path) {
   if (cache.has(path)) return cache.get(path);
   let data = null;
   try { data = decFields((await call('GET', path)).fields); } catch (e) { if (e.status !== 404) throw e; }
+  data = await readDay(path, data);
   if (data?.cards) applyNames(data, renames);
   if (path.startsWith(`${C.days}/`)) withSpecial(path.slice(C.days.length + 1), data);
   cache.set(path, data);
@@ -191,6 +239,7 @@ async function main() {
   // go through; once a day (the run between noon and 12:10pm) fail loudly so
   // GitHub emails the owner.
   await checkClock();
+  await signIn();
 
   if (configured && !DRY) {
     // Only a clear "not authorized" answer counts. If Green API itself hiccups
@@ -214,7 +263,10 @@ async function main() {
   const today = T.addDays(T.dayId(NOW), shift);
 
   const candidates = PT
-    ? (await list(C.days)).map((d) => { cache.set(`${C.days}/${d.id}`, withSpecial(d.id, applyNames(d.data, names))); return d.id; }).sort()
+    ? (await Promise.all((await list(C.days)).map(async (d) => {
+      cache.set(`${C.days}/${d.id}`, withSpecial(d.id, applyNames(await readDay(`${C.days}/${d.id}`, d.data), names)));
+      return d.id;
+    }))).sort()
     : [T.addDays(today, -2), T.addDays(today, -1), today];
   await nudge({ today, family, names });
 
@@ -285,7 +337,7 @@ async function nudge({ today, family, names }) {
   log(`reminder for ${today}: ${await postOnce(`nudge-${today}`, text)}`);
 }
 
-main().catch((e) => {
+main().finally(signOut).catch((e) => {
   if (e.status === 403) console.error('The database refused access. Publish the latest firestore.rules in the Firebase console (Firestore Database > Rules).');
   console.error(e.message || e);
   process.exitCode = 1;

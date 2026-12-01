@@ -64,9 +64,10 @@ console.log('\nDatabase');
 if (C.FIREBASE?.projectId && C.FIREBASE?.apiKey) {
   const url = `${process.env.FIRESTORE_BASE || 'https://firestore.googleapis.com/v1/'}projects/${C.FIREBASE.projectId}/databases/(default)/documents/days?pageSize=1&key=${C.FIREBASE.apiKey}`;
   try {
+    // Not signed in, so the current rules should refuse: only family phones get in.
     const res = await fetch(url);
-    if (res.ok) ok('The database answers and the rules allow reading.');
-    else if (res.status === 403) bad('The database refused. Publish firestore.rules (Firebase console > Firestore Database > Rules). If you did, check the apiKey.');
+    if (res.status === 403) ok('The database answers, and keeps out anyone who hasn\'t joined with the family code.');
+    else if (res.ok) bad('The database lets anyone read it. Publish the latest firestore.rules (Firebase console > Firestore Database > Rules).');
     else if (res.status === 404) bad('No database found. Create one (Firebase console > Build > Firestore Database), and check the projectId.');
     else if (res.status === 400) bad('Firebase rejected the apiKey. Copy it again from Project settings > Your apps.');
     else bad(`The database answered ${res.status}: ${(await res.text()).slice(0, 200)}`);

@@ -19,8 +19,10 @@ const T = await import('../js/time.js');
 const docs = new Map(); // 'days/2026-11-01' -> plain data
 let reads = 0;
 globalThis.fetch = async (url) => {
-  const path = decodeURIComponent(new URL(url).pathname.split('/documents/')[1]);
   const json = (status, body) => ({ ok: status < 400, status, statusText: '', json: async () => body });
+  // Quiet sign-in (js/auth.js): not a database read.
+  if (new URL(url).pathname.startsWith('/__mock/auth/')) return json(200, { localId: 'u1', idToken: 't', refreshToken: 'r', expiresIn: '3600', user_id: 'u1', id_token: 't', refresh_token: 'r', expires_in: '3600' });
+  const path = decodeURIComponent(new URL(url).pathname.split('/documents/')[1]);
   if (!path.includes('/')) {
     const list = [...docs].filter(([k]) => k.startsWith(`${path}/`)).map(([k, data]) => ({ name: `x/documents/${k}`, fields: encFields(data) }));
     reads += Math.max(1, list.length);
