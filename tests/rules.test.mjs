@@ -8,99 +8,199 @@ import * as T from '../js/time.js';
 
 const HOST = process.env.FIRESTORE_EMULATOR_HOST;
 const skip = HOST ? false : 'set FIRESTORE_EMULATOR_HOST (run under the Firestore emulator)';
-const ROOT = 'projects/dailyscatter-f0771/databases/(default)/documents';
+const PROJECT = 'dailyscatter-f0771';
+const ROOT = `projects/${PROJECT}/databases/(default)/documents`;
 const BASE = `http://${HOST}/v1/${ROOT}`;
 const OWNER = { Authorization: 'Bearer owner' }; // the emulator's rules bypass, for setting up
 
+import { TEST_FAMILY_CODE, TEST_ADMIN_CODE } from './rules-codes.mjs';
+
+// A signed-in phone, as the emulator accepts it (an unsigned anonymous-account token).
+function as(uid) {
+  if (!uid) return {};
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = `${b64({ alg: 'none', typ: 'JWT' })}.${b64({ sub: uid, user_id: uid, iat: now, exp: now + 3600, aud: PROJECT, iss: `https://securetoken.google.com/${PROJECT}`, firebase: { sign_in_provider: 'anonymous' } })}.`;
+  return { Authorization: `Bearer ${jwt}` };
+}
 async function req(method, url, body, headers = {}) {
   const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json', ...headers }, body: body && JSON.stringify(body) });
-  const json = await r.json().catch(() => ({}));
-  return { ok: r.ok, status: r.status, json };
+  return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
-const seed = (path, data) => req('PATCH', `${BASE}/${path}`, { fields: encFields(data) }, OWNER);
-const read = async (path) => decFields((await req('GET', `${BASE}/${path}`, null, OWNER)).json.fields);
-
-// What the app sends (js/db.js): a masked update, optionally with server-time fields.
-function write(path, data, mask, serverTime = []) {
-  const w = { update: { name: `${ROOT}/${path}`, fields: encFields(data) }, updateMask: { fieldPaths: mask }, currentDocument: { exists: true } };
-  if (serverTime.length) w.updateTransforms = serverTime.map((fieldPath) => ({ fieldPath, setToServerValue: 'REQUEST_TIME' }));
-  return req('POST', `${BASE}:commit`, { writes: [w] });
+const seed = (path, fields) => req('PATCH', `${BASE}/${path}`, { fields }, OWNER);
+const get = (uid, path) => req('GET', `${BASE}/${path}`, null, as(uid));
+// One commit, as the app sends it: [{ path, data, mask?, exists?, stamp? }].
+function commit(uid, writes) {
+  return req('POST', `${BASE}:commit`, {
+    writes: writes.map((w) => {
+      const out = { update: { name: `${ROOT}/${w.path}`, fields: encFields(w.data) } };
+      if (w.mask) out.updateMask = { fieldPaths: w.mask };
+      if (w.exists !== undefined) out.currentDocument = { exists: w.exists };
+      if (w.stamp) out.updateTransforms = w.stamp.map((fieldPath) => ({ fieldPath, setToServerValue: 'REQUEST_TIME' }));
+      return out;
+    }),
+  }, as(uid));
 }
-const start = (day, pid) => write(`days/${day}`, { cards: { [pid]: { name: pid, startedAt: Date.now(), answers: ['', '', '', '', ''], updatedAt: Date.now(), skipped: false } }, editing: pid }, [`cards.${pid}`, 'editing'], [`cards.${pid}.serverStartedAt`]);
-const save = (day, pid, fields) => write(`days/${day}`, { cards: { [pid]: fields }, editing: pid }, [...Object.keys(fields).map((k) => `cards.${pid}.${k}`), 'editing']);
+const ts = (minutesAgo) => ({ timestampValue: new Date(Date.now() - minutesAgo * 60_000).toISOString() });
 
 const today = T.dayId();
-const ROLL = { letter: 'B', prompts: ['a', 'b', 'c', 'd', 'e'], rolledBy: 'Josh', rolledAt: 1 };
-const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
-// Today's day document, rolled and (re)set for each test.
-async function fresh(extra = {}) {
-  await seed(`days/${today}`, { ...ROLL, ...extra });
-  return today;
+const BLANK = ['', '', '', '', ''];
+const join = (uid, pid, extra = {}) => commit(uid, [{ path: `members/${uid}`, data: { code: TEST_FAMILY_CODE, pid, at: 1, ...extra } }]);
+const card = (pid) => ({ name: pid, startedAt: Date.now(), updatedAt: Date.now(), skipped: false });
+// Start a card (and roll the day if `roll`), the way the app does.
+function start(uid, pid, day, { roll = false, col = 'days' } = {}) {
+  const w = [];
+  if (roll) {
+    w.push({ path: `${col}/${day}`, data: { rolledBy: pid, rolledAt: Date.now() }, exists: false });
+    w.push({ path: `${col}/${day}/deal/card`, data: { letter: 'B', prompts: ['a', 'b', 'c', 'd', 'e'] }, exists: false });
+  }
+  w.push({ path: `${col}/${day}/cards/${pid}`, data: card(pid), exists: false, stamp: ['serverStartedAt'] });
+  w.push({ path: `${col}/${day}/answers/${pid}`, data: { answers: BLANK, updatedAt: Date.now() } });
+  return commit(uid, w);
 }
+const answer = (uid, pid, day, answers, extra = {}) => commit(uid, [
+  { path: `days/${day}/answers/${pid}`, data: { answers, updatedAt: Date.now() } },
+  ...(extra.done ? [{ path: `days/${day}/cards/${pid}`, data: { doneAt: Date.now(), updatedAt: Date.now() }, mask: ['doneAt', 'updatedAt'] }] : []),
+]);
 
-test('a timed card: the database stamps the start, answers save while the clock runs', { skip }, async () => {
-  const day = await fresh();
-  const r = await start(day, 'josh');
+let n = 0;
+const fresh = () => `${T.addDays(today, 0)}`; // today's id; each test uses its own players
+const uniq = (s) => `${s}${++n}`;
+
+test('joining needs the family code; admin needs the admin code', { skip }, async () => {
+  assert.equal((await commit('p1', [{ path: 'members/p1', data: { code: 'wrong', at: 1 } }])).status, 403);
+  assert.ok((await join('p1', 'josh')).ok);
+  assert.equal((await commit('p1', [{ path: 'members/p2', data: { code: TEST_FAMILY_CODE, at: 1 } }])).status, 403, 'not for another phone');
+  assert.ok((await get('p1', 'members/p1')).ok, 'reads its own');
+  assert.equal((await get('p2', 'members/p1')).status, 403);
+  assert.equal((await join('p1', 'josh', { admin: true, adminCode: 'wrong' })).status, 403);
+  assert.ok((await join('p1', 'josh', { admin: true, adminCode: TEST_ADMIN_CODE })).ok);
+  assert.equal((await req('DELETE', `${BASE}/members/p1`, null, as('p2'))).status, 403, 'only a phone can leave for itself');
+  assert.ok((await req('DELETE', `${BASE}/members/p1`, null, as('p1'))).ok, 'the posting job leaves after each run');
+});
+
+test('strangers see nothing', { skip }, async () => {
+  await seed(`days/${T.addDays(today, -3)}`, encFields({ rolledBy: 'x', rolledAt: 1, letter: 'B', prompts: ['a'], cards: {} }));
+  for (const uid of [null, 'stranger']) {
+    assert.equal((await get(uid, `days/${T.addDays(today, -3)}`)).status, 403);
+    assert.equal((await get(uid, 'players/josh')).status, 403);
+  }
+});
+
+test('rolling starts your card; the letter stays hidden until others start', { skip }, async () => {
+  const day = T.addDays(today, 0);
+  const [a, b] = [uniq('roller'), uniq('later')];
+  await join(a, a); await join(b, b);
+  // Fresh day for this test.
+  const col = 'days';
+  const id = day;
+  await req('DELETE', `${BASE}/${col}/${id}`, null, OWNER);
+  await req('DELETE', `${BASE}/${col}/${id}/deal/card`, null, OWNER);
+  const noCard = await commit(a, [
+    { path: `${col}/${id}`, data: { rolledBy: a, rolledAt: 1 }, exists: false },
+    { path: `${col}/${id}/deal/card`, data: { letter: 'B', prompts: ['a', 'b', 'c', 'd', 'e'] }, exists: false },
+  ]);
+  assert.equal(noCard.status, 403, 'rolling without starting your own card');
+  const r = await start(a, a, id, { roll: true });
   assert.ok(r.ok, JSON.stringify(r.json));
-  const card = (await read(`days/${day}`)).cards.josh;
-  assert.ok(Math.abs(card.serverStartedAt - Date.now()) < 10_000, 'stamped by the database');
-  assert.ok((await save(day, 'josh', { answers: ['Bear', '', '', '', ''], updatedAt: Date.now() })).ok);
-  assert.ok((await save(day, 'josh', { answers: ['Bear', 'Bob', '', '', ''], doneAt: Date.now(), updatedAt: Date.now() })).ok, 'lock in');
-  assert.equal((await save(day, 'josh', { answers: ['Bear', 'Bob', 'Boat', '', ''], updatedAt: Date.now() })).status, 403, 'no changes after I\'m done');
-  assert.ok((await save(day, 'josh', { updatedAt: Date.now() })).ok, 'touching the card without changing answers is fine');
+  assert.ok((await get(a, `${col}/${id}/deal/card`)).ok, 'the roller sees the letter');
+  assert.equal((await get(b, `${col}/${id}/deal/card`)).status, 403, 'not before starting');
+  assert.ok((await get(b, `${col}/${id}`)).ok, 'the day itself (who rolled) is visible');
+  assert.ok((await start(b, b, id)).ok);
+  assert.ok((await get(b, `${col}/${id}/deal/card`)).ok, 'after starting');
+  const stamped = decFields((await get(b, `${col}/${id}/cards/${b}`)).json.fields).serverStartedAt;
+  assert.ok(Math.abs(stamped - Date.now()) < 10_000, 'start stamped by the database');
 });
 
-test('a phone can\'t choose its own start time, or restart', { skip }, async () => {
-  const day = await fresh();
-  const forged = await write(`days/${day}`, { cards: { zach: { name: 'zach', startedAt: Date.now(), serverStartedAt: Date.now(), answers: [], updatedAt: 1, skipped: false } }, editing: 'zach' }, ['cards.zach', 'editing']);
-  assert.equal(forged.status, 403, 'start without the database stamp');
-  assert.ok((await start(day, 'zach')).ok);
-  assert.equal((await start(day, 'zach')).status, 403, 'restart the clock');
-  assert.equal((await save(day, 'zach', { skipped: true })).status, 403, 'skip (only helper players can)');
+test('answers stay private until your own card is locked', { skip }, async () => {
+  const id = fresh();
+  const [a, b] = [uniq('fast'), uniq('slow')];
+  await join(a, a); await join(b, b);
+  assert.ok((await start(a, a, id)).ok);
+  assert.ok((await answer(a, a, id, ['Bear', '', '', '', ''], { done: true })).ok, 'lock in');
+  assert.equal((await get(b, `days/${id}/answers/${a}`)).status, 403, 'before starting');
+  assert.ok((await get(b, `days/${id}/cards/${a}`)).ok, 'but everyone sees who has played');
+  assert.ok((await start(b, b, id)).ok);
+  assert.equal((await get(b, `days/${id}/answers/${a}`)).status, 403, 'while still playing');
+  assert.ok((await get(b, `days/${id}/answers/${b}`)).ok, 'your own, always');
+  assert.ok((await answer(b, b, id, ['Bob', '', '', '', ''], { done: true })).ok);
+  assert.ok((await get(b, `days/${id}/answers/${a}`)).ok, 'once you are done');
 });
 
-test('answers lock when the timer runs out, with a few minutes\' grace', { skip }, async () => {
-  const card = { name: 'x', startedAt: 1, answers: ['', '', '', '', ''], updatedAt: 1, skipped: false };
-  const fields = encFields({ ...ROLL, cards: { inTime: card, late: card } });
-  // Started 4 and 7 minutes ago, by the database's clock (a 3:00 timer + 3:00 grace).
-  for (const [pid, min] of [['inTime', 4], ['late', 7]]) fields.cards.mapValue.fields[pid].mapValue.fields.serverStartedAt = { timestampValue: ago(min) };
-  await req('PATCH', `${BASE}/days/${today}`, { fields }, OWNER);
-  assert.ok((await save(today, 'inTime', { answers: ['Bear', '', '', '', ''], updatedAt: Date.now() })).ok, 'still saves at 4 minutes');
-  assert.equal((await save(today, 'late', { answers: ['Bear', '', '', '', ''], updatedAt: Date.now() })).status, 403, 'refused at 7 minutes');
+test('your answers lock with the timer (+3 min grace) and after "I\'m done"', { skip }, async () => {
+  const id = fresh();
+  const [a, b, c] = [uniq('intime'), uniq('late'), uniq('done')];
+  for (const [uid, min] of [[a, 4], [b, 7], [c, 1]]) {
+    await join(uid, uid);
+    await seed(`days/${id}/cards/${uid}`, { ...encFields({ name: uid, startedAt: 1, updatedAt: 1, skipped: false }), serverStartedAt: ts(min) });
+    await seed(`days/${id}/answers/${uid}`, encFields({ answers: BLANK, updatedAt: 1 }));
+  }
+  assert.ok((await answer(a, a, id, ['Bear', '', '', '', ''])).ok, '4 minutes in');
+  assert.equal((await answer(b, b, id, ['Bear', '', '', '', ''])).status, 403, '7 minutes in');
+  assert.ok((await answer(c, c, id, ['Bee', '', '', '', ''], { done: true })).ok);
+  assert.equal((await answer(c, c, id, ['Bee', 'Bob', '', '', ''])).status, 403, 'after I\'m done');
+  assert.ok((await answer(c, c, id, ['Bee', '', '', '', ''])).ok, 'resending the same answers is fine');
 });
 
-test('cards can\'t change after the day ends, or be removed', { skip }, async () => {
+test('a phone can\'t pick its own start time, restart, or write someone else\'s card', { skip }, async () => {
+  const id = fresh();
+  const [a, b] = [uniq('honest'), uniq('other')];
+  await join(a, a); await join(b, b);
+  const forged = await commit(a, [{ path: `days/${id}/cards/${a}`, data: { ...card(a), serverStartedAt: Date.now() }, exists: false }]);
+  assert.equal(forged.status, 403);
+  assert.ok((await start(a, a, id)).ok);
+  assert.equal((await commit(a, [{ path: `days/${id}/cards/${a}`, data: card(a), stamp: ['serverStartedAt'] }])).status, 403, 'restart');
+  assert.equal((await commit(a, [{ path: `days/${id}/cards/${a}`, data: { skipped: true }, mask: ['skipped'] }])).status, 403, 'skip');
+  assert.equal((await answer(a, b, id, ['x', '', '', '', ''])).status, 403, 'someone else\'s answers');
+  assert.equal((await start(a, b, id)).status, 403, 'someone else\'s card');
+});
+
+test('helper players (Kenny): any family phone, no timer, can skip', { skip }, async () => {
+  const id = fresh();
+  const h = uniq('helper');
+  await join(h, h);
+  await req('DELETE', `${BASE}/days/${id}/cards/kenny`, null, OWNER);
+  const r = await commit(h, [{ path: `days/${id}/cards/kenny`, data: { name: 'Kenny', assisted: true, skipped: true, updatedAt: 1 } }]);
+  assert.ok(r.ok, JSON.stringify(r.json));
+  assert.ok((await commit(h, [{ path: `days/${id}/cards/kenny`, data: { skipped: false, startedAt: Date.now() }, mask: ['skipped', 'startedAt'] }])).ok);
+  assert.ok((await answer(h, 'kenny', id, ['Bear', '', '', '', ''])).ok);
+});
+
+test('after the day: answers open to the family, nothing changes', { skip }, async () => {
   const old = T.addDays(today, -2);
-  await seed(`days/${old}`, { ...ROLL, cards: { kenny: { name: 'Kenny', assisted: true, answers: ['', '', '', '', ''], updatedAt: 1 } } });
-  assert.equal((await save(old, 'kenny', { answers: ['Bear', '', '', '', ''] })).status, 403);
-  const day = await fresh();
-  assert.ok((await start(day, 'sara')).ok);
-  const removed = await write(`days/${day}`, { editing: 'sara' }, ['cards.sara', 'editing']);
-  assert.equal(removed.status, 403);
+  const [a, b] = [uniq('player'), uniq('skipper')];
+  await join(a, a); await join(b, b);
+  await seed(`days/${old}`, encFields({ rolledBy: a, rolledAt: 1 }));
+  await seed(`days/${old}/cards/${a}`, { ...encFields({ name: a, startedAt: 1, updatedAt: 1, skipped: false }), serverStartedAt: ts(2 * 24 * 60) });
+  await seed(`days/${old}/answers/${a}`, encFields({ answers: ['Bear', '', '', '', ''], updatedAt: 1 }));
+  assert.ok((await get(b, `days/${old}/answers/${a}`)).ok, 'someone who never played that day');
+  assert.equal((await answer(a, a, old, ['Bob', '', '', '', ''])).status, 403);
+  assert.equal((await start(b, b, old)).status, 403, 'no late starts');
 });
 
-test('one card per write, named in editing', { skip }, async () => {
-  const day = await fresh();
-  assert.ok((await start(day, 'josh')).ok);
-  const sneaky = await write(`days/${day}`, { cards: { josh: { answers: ['x', '', '', '', ''] } }, editing: 'zach' }, ['cards.josh.answers', 'editing']);
-  assert.equal(sneaky.status, 403);
+test('challenges and merges for everyone; score fixes and the family list for the admin', { skip }, async () => {
+  const id = T.addDays(today, -1);
+  const [p, adm] = [uniq('player'), uniq('admin')];
+  await join(p, p); await join(adm, adm, { admin: true, adminCode: TEST_ADMIN_CODE });
+  await seed(`days/${id}`, encFields({ rolledBy: p, rolledAt: 1, letter: 'B', prompts: ['a', 'b', 'c', 'd', 'e'], cards: { old: { name: 'Old', answers: ['x'] } } }));
+  const flag = { path: `days/${id}`, data: { flags: { zach__1__josh: { target: 'zach', idx: 1, by: 'josh', at: 1 } } }, mask: ['flags.zach__1__josh'] };
+  assert.ok((await commit(p, [flag])).ok);
+  const fix = { path: `days/${id}`, data: { overrides: { zach__1: { target: 'zach', idx: 1, points: 2, by: 'josh', at: 1 } } }, mask: ['overrides.zach__1'] };
+  assert.equal((await commit(p, [fix])).status, 403);
+  assert.ok((await commit(adm, [fix])).ok);
+  assert.equal((await commit(adm, [{ path: `days/${id}`, data: { cards: { old: { name: 'Old', answers: ['y'] } } }, mask: ['cards.old.answers'] }])).status, 403, 'old cards are frozen');
+  assert.ok((await get(p, `days/${id}`)).ok, 'old days (cards inside) still readable');
+  assert.equal((await commit(p, [{ path: 'meta/family', data: { members: ['a'], updatedAt: 1 } }])).status, 403);
+  assert.ok((await commit(adm, [{ path: 'meta/family', data: { members: ['a'], updatedAt: 1 } }])).ok);
 });
 
-test('helper players (Kenny): no timer, can skip, until the day ends', { skip }, async () => {
-  const day = await fresh();
-  const r = await write(`days/${day}`, { cards: { kenny: { name: 'Kenny', assisted: true, skipped: true, answers: ['', '', '', '', ''], updatedAt: 1 } }, editing: 'kenny' }, ['cards.kenny', 'editing']);
-  assert.ok(r.ok, JSON.stringify(r.json));
-  assert.ok((await save(day, 'kenny', { skipped: false, startedAt: Date.now() })).ok);
-  assert.ok((await save(day, 'kenny', { answers: ['Bear', '', '', '', ''] })).ok);
-});
-
-test('cards started before these rules can still be finished that day', { skip }, async () => {
-  const day = await fresh({ cards: { lois: { name: 'Lois', startedAt: Date.now() - 60_000, answers: ['', '', '', '', ''], updatedAt: 1, skipped: false } } });
-  assert.ok((await save(day, 'lois', { answers: ['Bear', '', '', '', ''], updatedAt: Date.now() })).ok);
-});
-
-test('flags, merges and overrides still work (no card changes)', { skip }, async () => {
-  const day = await fresh();
-  const r = await write(`days/${day}`, { flags: { zach__1__josh: { target: 'zach', idx: 1, by: 'josh', at: 1 } } }, ['flags.zach__1__josh']);
-  assert.ok(r.ok, JSON.stringify(r.json));
+test('practice: Reveal opens everyone\'s answers', { skip }, async () => {
+  const id = T.addDays(today, 1);
+  const [a, b] = [uniq('pa'), uniq('pb')];
+  await join(a, a); await join(b, b);
+  await req('DELETE', `${BASE}/pt_days/${id}`, null, OWNER);
+  assert.ok((await start(a, a, id, { roll: true, col: 'pt_days' })).ok);
+  assert.equal((await get(b, `pt_days/${id}/answers/${a}`)).status, 403);
+  assert.ok((await commit(b, [{ path: `pt_days/${id}`, data: { revealedAt: Date.now() }, mask: ['revealedAt'] }])).ok);
+  assert.ok((await get(b, `pt_days/${id}/answers/${a}`)).ok);
 });

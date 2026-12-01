@@ -1,46 +1,40 @@
-# Clock rules: rolling them out
+# The database rules: who's in, privacy, and the clock
 
-The database keeps the timer honest. When a card starts, Firestore stamps the time itself, and `firestore.rules` refuses answer changes once the timer (plus 3 minutes' grace) runs out, after "I'm done", or after the day ends. Nobody sees anything new: no sign-in, no new screens.
+`firestore.rules` is published by hand: Firebase console → **Firestore Database** → **Rules**, paste the file, **Publish**. Anonymous sign-in must be on (**Authentication → Sign-in method → Anonymous**).
 
-The app and the rules have to change in the right order, or saves get refused. That's why there are two steps, a few days apart.
+## Who's in
 
-## Step 1, before merging the app update
+Each phone signs in quietly with an anonymous Firebase account (`js/auth.js`; no screen, no password) and joins once with the family code (`members/<account>`). The rules check the code themselves, against `familyHash()`, so nothing is readable or writable without it. The admin code, checked against `adminHash()`, makes a phone the admin: only the admin can fix scores or set the family list.
 
-1. Open the Firebase console → **Firestore Database** → **Rules**.
-2. Replace everything there with the contents of [`docs/firestore-step1.rules`](firestore-step1.rules), then **Publish**.
+If a phone's storage is cleared, it gets a new account and asks for the code again, then the name, as on a new phone.
 
-This only allows one new field (`editing`), so the app everyone has today keeps working and the updated app can save.
+The WhatsApp poster and Sheabot join the same way on each run, with admin rights so they can read everyone's answers, and delete their temporary account afterwards. They need the two codes as secrets: `FAMILY_CODE` and `ADMIN_CODE` (GitHub secrets for the poster, Script Properties for Sheabot).
 
-3. Merge the app update. Phones pick it up the next time the app is opened.
+## Privacy
 
-## Step 2, once everyone has played on the updated app
+Since private answers, each day is stored as:
 
-1. Run:
+- `days/<id>`: who rolled it, challenges, "same as" merges, score fixes. Everyone in the family can read it.
+- `days/<id>/deal/card`: the letter and categories. Readable once you've started your card (or the day is over).
+- `days/<id>/cards/<player>`: when they started and finished. Everyone can read these ("waiting on…").
+- `days/<id>/answers/<player>`: their answers. Readable by them, and by others once *their own* card is locked (done, or out of time), or the day is over.
 
-   ```
-   npm run clock-check
-   ```
+Days played before this keep everything inside `days/<id>`, readable by the family and frozen. `js/daydoc.js` puts either layout into the same shape for the app.
 
-   It lists each player's latest card from the last two weeks and whether it was played on the updated app. It only reads.
-2. When it says everyone is updated, replace the rules with [`firestore.rules`](../firestore.rules) and **Publish**.
+Helper players (Kenny) are the exception: any family phone can play their card, so their answers are readable by the family at any time.
 
-Someone who hasn't played in a while doesn't need to hold this up: when they next open the app, it updates before they start a card. The only risk is a phone that has the old app open in the background during the switch. Its saves would be refused ("Too late to save"), and the answers stay in that phone's backup.
-
-## Undoing it
-
-Publish `docs/firestore-step1.rules` again. The updated app works with either.
-
-## What the rules check
+## The clock
 
 - A card's start is stamped by the database (`serverStartedAt`). A phone can't set it, move it, or restart the clock.
-- Answers can change only until the timer runs out plus 3 minutes (slow networks, the last save after "Time's up"), and not at all after "I'm done".
-- No card changes after the day ends, and cards can't be removed.
-- Each write changes one card, named in `editing`.
-- Helper players (`ASSISTED_PLAYERS`, e.g. Kenny) have no timer and can skip, until the day ends.
+- Answers change only until the timer runs out plus 3 minutes (slow networks, the last save after "Time's up"), and not at all after the card ends ("I'm done", or time's up: the app records `doneAt` either way).
+- No changes after the day ends; cards can't be removed.
+- Helper players have no timer and can skip, until the day ends.
 
-Not covered yet: knowing *who* is writing. Anyone with the app's address can still read answers before the reveal, write someone else's card, or set scores in admin mode. Fixing that needs each phone to have an identity (the "private answers" step).
+## Checking it's live
+
+`npm run doctor` reads the database without signing in. With these rules published it should be refused ("keeps out anyone who hasn't joined"). If it can read, the old rules are still up.
 
 ## Tests
 
-- `npm test`: includes a check that `firestore.rules` lists the same helper players and special-card timers as `js/config.js` and `js/prompts.js`. If you add a special card with `timerSeconds`, add it to `timerSeconds()` in `firestore.rules` too.
-- `npm run test:rules`: runs `tests/rules.test.mjs` against Google's Firestore emulator (needs Java; downloads the emulator the first time). This also runs in CI.
+- `npm test` checks that `firestore.rules` carries the same code hashes, helper player and special-card timers as `js/config.js` and `js/prompts.js`. Change a code or add a special card with `timerSeconds`? Update `firestore.rules` too, and publish it.
+- `npm run test:rules` runs `tests/rules.test.mjs` against Google's Firestore emulator (needs Java; downloads the emulator the first time), with test codes swapped in. It also runs in CI.

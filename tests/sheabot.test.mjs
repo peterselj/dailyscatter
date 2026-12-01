@@ -12,7 +12,7 @@ const GROUP = '120363000000000000@g.us';
 const at = (hhmm, date = '2026-11-12') => Date.parse(`${date}T${hhmm}:00-05:00`);
 
 function world({ props = {}, docs = {}, gemini } = {}) {
-  const calls = { gemini: [], sent: [], settings: [], firestore: 0 };
+  const calls = { gemini: [], sent: [], settings: [], firestore: 0, auth: [], writes: [] };
   const cache = new Map();
   const res = (code, body) => ({ getResponseCode: () => code, getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)) });
   const sandbox = {
@@ -26,10 +26,15 @@ function world({ props = {}, docs = {}, gemini } = {}) {
     ContentService: { createTextOutput: (t) => ({ text: t }) },
     UrlFetchApp: { fetch(url, opts = {}) {
       const body = opts.payload ? JSON.parse(opts.payload) : null;
+      if (url.includes('identitytoolkit.googleapis.com')) {
+        calls.auth.push(url.split('accounts:')[1].split('?')[0]);
+        return res(200, { idToken: 'bot-token', localId: 'bot1' });
+      }
       if (url.includes('firestore.googleapis.com')) {
         calls.firestore++;
         const path = decodeURIComponent(url.split('/documents/')[1].split('?')[0]);
-        if (!path.includes('/')) {
+        if (opts.method && opts.method !== 'get') { calls.writes.push({ method: opts.method, path, body, auth: opts.headers?.Authorization }); return res(200, {}); }
+        if (path.split('/').length % 2 === 1) {
           const list = Object.entries(docs).filter(([k]) => k.startsWith(`${path}/`)).map(([k, v]) => ({ name: `x/documents/${k}`, fields: encFields(v) }));
           return res(200, { documents: list });
         }
@@ -122,6 +127,29 @@ test('includes today once everyone in the family has finished (Kenny is optional
   w = world({ docs });
   w.post(hook('Sheabot, rule on wolfberry'));
   assert.match(w.calls.gemini[0].question, /results are not out yet/);
+});
+
+test('signs in as a temporary family member to read results, then leaves', () => {
+  const docs = structuredClone(DOCS);
+  // Thursday in the new layout: letter, cards and answers kept separately.
+  delete docs['days/2026-11-12'];
+  docs['days/2026-11-12'] = { rolledBy: 'Josh', rolledAt: at('09:00') };
+  docs['days/2026-11-12/deal/card'] = { letter: 'W', prompts: ['A fruit', 'A tool', 'A sport', 'A color', 'A verb'] };
+  for (const [pid, name, hhmm, answers] of [['josh', 'Josh', '09:00', ['Watermelon', 'Wrench', 'Wrestling', 'White', 'Walk']], ['zach', 'Zach', '14:00', ['Wolfberry', 'Wedge', '', 'Wine', 'Wander']]]) {
+    docs[`days/2026-11-12/cards/${pid}`] = { name, startedAt: at(hhmm), doneAt: at(hhmm) + 60000 };
+    docs[`days/2026-11-12/answers/${pid}`] = { answers };
+  }
+  const w = world({ docs, props: { FAMILY_CODE: ' Family Code ', ADMIN_CODE: 'Admin' } });
+  w.post(hook('Sheabot, is wolfberry a fruit?'));
+  const asked = w.calls.gemini.at(-1).question;
+  assert.match(asked, /Today \(2026-11-12\), letter W/);
+  assert.match(asked, /Zachary: Wolfberry/);
+  assert.deepEqual(w.calls.auth, ['signUp', 'delete'], 'signed in, then deleted the temporary account');
+  const join = w.calls.writes.find((x) => x.method === 'patch');
+  assert.equal(join.path, 'members/bot1');
+  assert.equal(join.body.fields.code.stringValue, 'family code', 'the code, as the app hashes it');
+  assert.equal(join.body.fields.admin.booleanValue, true);
+  assert.ok(w.calls.writes.some((x) => x.method === 'delete' && x.path === 'members/bot1'), 'and left');
 });
 
 test('reads the message being replied to', () => {

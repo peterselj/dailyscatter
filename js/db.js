@@ -1,6 +1,8 @@
 // Tiny Firestore client over the REST API (no SDK: keeps the page light).
-import { FIREBASE } from './config.js?v=202611262309';
-import { encFields, decFields, SAFE_KEY } from './codec.js?v=202611262309';
+// Every request carries this phone's sign-in token (js/auth.js).
+import { FIREBASE } from './config.js?v=202612011147';
+import { encFields, decFields, SAFE_KEY } from './codec.js?v=202612011147';
+import { token, dropToken } from './auth.js?v=202612011147';
 
 const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 // Running locally talks to the mock server in tests/ instead of the real database.
@@ -11,20 +13,24 @@ export class DbError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-async function call(method, path, { query = [], body } = {}) {
+async function call(method, path, { query = [], body } = {}, retried = false) {
   const qs = new URLSearchParams([['key', FIREBASE.apiKey], ...query]);
+  let auth;
+  try { auth = await token(); } catch (e) { throw new DbError(e.status === 0 ? 0 : 401, e.message); }
   let res;
   try {
     // ':commit' is an action on the whole database; everything else is a document path.
     res = await fetch(`${API}${ROOT}${path.startsWith(':') ? '' : '/'}${path}?${qs}`, {
       method,
       cache: 'no-store',
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: { Authorization: `Bearer ${auth}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
     throw new DbError(0, 'Network error');
   }
+  // An expired or revoked token: get a fresh one and try once more.
+  if (res.status === 401 && !retried) { dropToken(); return call(method, path, { query, body }, true); }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).error?.message ?? msg; } catch { /* ignore */ }
@@ -89,15 +95,21 @@ export async function deleteDoc(path) {
 }
 
 /**
- * Like setDoc, but `serverTime` fields are set to the database's own clock
- * (phones' clocks can't be trusted for the timer). Returns nothing: read the
- * document again if you need it.
+ * Several writes in one request, all or nothing: [{ path, data, mask?, exists?, serverTime? }].
+ * `serverTime` fields (relative to the document) are set to the database's own
+ * clock (phones' clocks can't be trusted for the timer). Returns nothing: read
+ * documents again if you need them.
  */
-export async function setDocStamped(path, data, { mask, exists, serverTime = [] } = {}) {
-  checkPaths([...(mask ?? []), ...serverTime]);
-  const write = { update: { name: `${ROOT}/${path}`, fields: encFields(data) } };
-  if (mask) write.updateMask = { fieldPaths: mask };
-  if (exists !== undefined) write.currentDocument = { exists };
-  if (serverTime.length) write.updateTransforms = serverTime.map((fieldPath) => ({ fieldPath, setToServerValue: 'REQUEST_TIME' }));
-  await call('POST', ':commit', { body: { writes: [write] } });
+export async function commit(writes) {
+  const body = {
+    writes: writes.map(({ path, data, mask, exists, serverTime = [] }) => {
+      checkPaths([...(mask ?? []), ...serverTime]);
+      const w = { update: { name: `${ROOT}/${path}`, fields: encFields(data) } };
+      if (mask) w.updateMask = { fieldPaths: mask };
+      if (exists !== undefined) w.currentDocument = { exists };
+      if (serverTime.length) w.updateTransforms = serverTime.map((fieldPath) => ({ fieldPath, setToServerValue: 'REQUEST_TIME' }));
+      return w;
+    }),
+  };
+  await call('POST', ':commit', { body });
 }

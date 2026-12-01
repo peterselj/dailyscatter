@@ -14,10 +14,11 @@ It sends through [GREEN-API](https://green-api.com), which links a WhatsApp numb
 **Setup (one time):**
 1. **Get a spare number** and set it up in the **WhatsApp Business** app. That app can run on the same iPhone as your regular WhatsApp, for example using a second eSIM. Name it "Daily Scatter" and add it to the family group.
 2. **Connect it to GREEN-API:** sign up at green-api.com and create an instance on the free Developer plan. Then, in WhatsApp Business, go to Settings → Linked devices → Link a device, and scan the QR code from the GREEN-API console.
-3. **Add three secrets to this repo** (Settings → Secrets and variables → Actions → New repository secret):
+3. **Add these secrets to this repo** (Settings → Secrets and variables → Actions → New repository secret):
    - `GREEN_API_URL`: the API URL shown in the GREEN-API console, like `https://7103.api.greenapi.com`
    - `GREEN_API_INSTANCE`: the instance id (`idInstance`)
    - `GREEN_API_TOKEN`: the instance token (`apiTokenInstance`)
+   - `FAMILY_CODE` and `ADMIN_CODE`: the game's two codes. The database only lets family in, so each run joins like a phone (with admin rights, to read everyone's answers) and leaves at the end.
 4. **Find the group's id:** go to Actions → **Post results to WhatsApp** → **Run workflow**, choose **list-groups**, and open the run's log. Copy the family group's id (it ends in `@g.us`) into a secret named `WHATSAPP_CHAT_ID`.
 5. **Optional test chat:** make a small test group with the bot and add its id as `WHATSAPP_TEST_CHAT_ID`. Running the workflow with **playtest** then posts playtest results there right away. Practice results never go to the family group.
 6. **Preview:** run the workflow with **dry-run** to see exactly what it would post, without posting anything.

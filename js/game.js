@@ -1,11 +1,13 @@
 // Game actions: everything that reads or writes the database.
-import * as db from './db.js?v=202611262309';
-import * as T from './time.js?v=202611262309';
-import { promptsFor, swapRepeats, rollLetter, SPECIAL_CARDS, withSpecial, timerFor, promptCount } from './prompts.js?v=202611262309';
-import { flagKey, mergeKey, overrideKey, applyNames } from './scoring.js?v=202611262309';
-import { ASSISTED_PLAYERS } from './config.js?v=202611262309';
-import { PLAYTEST } from './mode.js?v=202611262309';
-import { revealTime, stillPlaying } from './reveal.js?v=202611262309';
+import * as db from './db.js?v=202612011147';
+import * as T from './time.js?v=202612011147';
+import { promptsFor, swapRepeats, rollLetter, SPECIAL_CARDS, withSpecial, timerFor, promptCount } from './prompts.js?v=202612011147';
+import { flagKey, mergeKey, overrideKey, applyNames } from './scoring.js?v=202612011147';
+import { ASSISTED_PLAYERS } from './config.js?v=202612011147';
+import { PLAYTEST } from './mode.js?v=202612011147';
+import { revealTime, stillPlaying } from './reveal.js?v=202612011147';
+import { assembleDay, isOldLayout } from './daydoc.js?v=202612011147';
+import { token, uid, JOINED } from './auth.js?v=202612011147';
 
 // Playtest data lives in its own collections so it never mixes with real games.
 const DAYS = PLAYTEST ? 'pt_days' : 'days';
@@ -15,6 +17,33 @@ const FAMILY = PLAYTEST ? 'pt_meta/family' : 'meta/family';
 
 // Cache of day documents: id -> data, or null if nobody has rolled that day.
 export const days = {};
+
+// Who this phone plays as, and whether it's the admin (set by the app).
+let me = null;
+let admin = false;
+export function setIdentity({ pid = null, isAdmin = false } = {}) { me = pid; admin = isAdmin; }
+
+// --- Joining: the family code, checked by the database (firestore.rules) ---
+const memberPath = async () => { await token(); return `members/${uid()}`; };
+const norm = (code) => String(code).trim().toLowerCase(); // as the app hashes it
+
+/** Join with the family code; `pid` links this phone to the player it already is. */
+export async function join(code, pid = null) {
+  const data = { code: norm(code), at: Date.now() };
+  if (pid) data.pid = pid;
+  await db.setDoc(await memberPath(), data, { mask: Object.keys(data) });
+  try { localStorage.setItem(JOINED, 'true'); } catch { /* private mode */ }
+}
+export const hasJoined = () => { try { return localStorage.getItem(JOINED) === 'true'; } catch { return false; } };
+
+export async function linkPlayer(pid) {
+  await db.setDoc(await memberPath(), { pid }, { mask: ['pid'] });
+}
+
+/** The admin code makes this phone the admin (checked by the database too). */
+export async function becomeAdmin(code) {
+  await db.setDoc(await memberPath(), { admin: true, adminCode: norm(code) }, { mask: ['admin', 'adminCode'] });
+}
 
 const dayPath = (id) => `${DAYS}/${id}`;
 
@@ -32,8 +61,46 @@ function keep(id, data) {
   return days[id];
 }
 
+// A day's letter and categories never change once rolled, so they're read once.
+const deals = {};
+const finalAnswers = {}; // day id -> pid -> answers that can no longer change
+const optional = (p) => p.catch((e) => (e.status === 403 || e.status === 404 ? null : Promise.reject(e)));
+
+// Whose answers this phone may read for a day, before asking (a refused read still costs one).
+function seesAllAnswers(id, cards) {
+  if (admin) return true;
+  const mine = me && cards[me];
+  return isRevealed(id) || !!mine?.doneAt;
+}
+
+/** Loads one day (either layout), with everyone's answers once this phone may see them. */
 export async function loadDay(id) {
-  return keep(id, await db.getDoc(dayPath(id)));
+  const day = await db.getDoc(dayPath(id));
+  if (!day || isOldLayout(day)) return keep(id, day);
+  const base = dayPath(id);
+  const [cardList, deal] = await Promise.all([
+    db.listDocs(`${base}/cards`),
+    deals[id] ? Promise.resolve(deals[id]) : optional(db.getDoc(`${base}/deal/card`)),
+  ]);
+  if (deal) deals[id] = deal;
+  const cards = Object.fromEntries(cardList.map((d) => [d.id, d.data]));
+  // Answers on a locked card (done, or the day is over) can't change, so they're read once.
+  const final = (finalAnswers[id] ??= {});
+  const answers = { ...final };
+  const open = Object.keys(cards).filter((pid) => !final[pid]);
+  // Everyone's (when you may see them), else only your own and helper players' (any
+  // family phone can play those). A list costs one read per player, so when only a
+  // few are still open, read those one by one.
+  const mineToo = [me, ...ASSISTED_PLAYERS.map((p) => p.id)].filter((pid) => pid && open.includes(pid));
+  const wanted = seesAllAnswers(id, cards) ? open : mineToo;
+  if (wanted.length > 2 && wanted.length === open.length && Object.keys(final).length === 0) {
+    for (const d of (await optional(db.listDocs(`${base}/answers`))) ?? []) answers[d.id] = d.data;
+  } else {
+    await Promise.all(wanted.map(async (pid) => { const a = await optional(db.getDoc(`${base}/answers/${pid}`)); if (a) answers[pid] = a; }));
+  }
+  const over = Date.now() > T.lockTime(id) + 5 * 60_000;
+  for (const [pid, a] of Object.entries(answers)) if (cards[pid]?.doneAt || (over && !PLAYTEST)) final[pid] = a;
+  return keep(id, assembleDay(day, { deal, cards, answers }));
 }
 
 // Loads a week's days up to `upTo`. With `onlyFresh`, days already cached are
@@ -93,7 +160,8 @@ export async function loadAllDays({ now = Date.now() } = {}) {
       saveHistory(through, h.fullAt);
     } else {
       const list = await db.listDocs(DAYS);
-      for (const { id, data } of list) keep(id, data);
+      for (const { id, data } of list) if (isOldLayout(data)) keep(id, data);
+      await Promise.all(list.filter(({ data }) => !isOldLayout(data)).map(({ id }) => loadDay(id)));
       saveHistory(through, now);
     }
     historyAt = now;
@@ -127,32 +195,40 @@ export function playerId(name) {
 
 export const assistedById = (id) => ASSISTED_PLAYERS.find((p) => p.id === id) ?? null;
 
-// First person of the day rolls the letter. If two people roll at the same
-// moment, the database accepts only the first; everyone gets that letter.
-export async function rollDay(today, rollerName) {
+// First person of the day rolls the letter, as part of starting their card (the
+// database only accepts a roll together with the roller's card). If two people
+// roll at the same moment, the database accepts only the first; everyone gets that letter.
+export async function rollFor(today, rollerName) {
   const wid = T.weekId(today);
   await loadWeek(wid, today);
-  if (days[today]?.letter) return days[today];
+  if (days[today]) return null; // already rolled
   const earlier = T.weekDays(wid).filter((d) => d !== today);
   const used = earlier.map((d) => days[d]?.letter).filter(Boolean);
   const special = SPECIAL_CARDS[today];
-  const data = {
+  const deal = {
     letter: special?.letter ?? rollLetter(used),
     prompts: special?.prompts?.length >= 5
       ? promptsFor(today, wid, T.weekdayIndex(today))
       : swapRepeats(promptsFor(today, wid, T.weekdayIndex(today)), earlier.flatMap((d) => days[d]?.prompts ?? []), today),
-    rolledBy: rollerName,
-    rolledAt: Date.now(),
   };
-  if (special?.title) data.title = special.title;
+  const day = { rolledBy: rollerName, rolledAt: Date.now() };
+  if (special?.title) { day.title = special.title; deal.title = special.title; }
+  return { day, deal };
+}
+
+const rollWrites = (today, roll) => roll ? [
+  { path: dayPath(today), data: roll.day, exists: false },
+  { path: `${dayPath(today)}/deal/card`, data: roll.deal, exists: false },
+] : [];
+
+// Commit with a roll; if someone else rolled first, commit again without it.
+async function commitMaybeRolling(today, roll, writes) {
   try {
-    keep(today, await db.setDoc(dayPath(today), data, { exists: false }));
+    await db.commit([...rollWrites(today, roll), ...writes]);
   } catch (e) {
-    if (e.status === 0) throw e;
-    const d = await loadDay(today); // someone beat us to it
-    if (!d?.letter) throw e;
+    if (!roll || e.status === 0 || e.status === 403) throw e;
+    await db.commit(writes); // someone beat us to the roll
   }
-  return days[today];
 }
 
 // --- Time: real days close at midnight ET; playtest days close when someone taps Reveal.
@@ -213,12 +289,19 @@ export async function nextDay() {
 export async function wipePlaytest() {
   if (!PLAYTEST) return;
   const list = await db.listDocs(DAYS);
-  await Promise.all(list.map(({ id }) => db.deleteDoc(`${DAYS}/${id}`)));
+  await Promise.all(list.map(async ({ id }) => {
+    const cards = await db.listDocs(`${DAYS}/${id}/cards`);
+    await Promise.all(cards.flatMap((c) => [db.deleteDoc(`${DAYS}/${id}/cards/${c.id}`), db.deleteDoc(`${DAYS}/${id}/answers/${c.id}`)]));
+    await db.deleteDoc(`${DAYS}/${id}/deal/card`);
+    await db.deleteDoc(`${DAYS}/${id}`);
+  }));
   await db.deleteDoc(CLOCK);
   const posts = await db.listDocs('pt_posts');
   await Promise.all(posts.map(({ id }) => db.deleteDoc(`pt_posts/${id}`)));
   for (const k of Object.keys(days)) delete days[k];
   for (const k of Object.keys(fetched)) delete fetched[k];
+  for (const k of Object.keys(deals)) delete deals[k];
+  for (const k of Object.keys(finalAnswers)) delete finalAnswers[k];
   forgetHistory();
   historyAt = 0;
   dayShift = 0;
@@ -235,43 +318,52 @@ export function cardOpen(card, dayId, now = Date.now()) {
   return !!card?.startedAt && !card.skipped && now < deadline(card, dayId);
 }
 
-// Starts (or resumes) a player's card. Returns the card.
-export async function startCard(today, pid, name, { assisted = false, delayMs = 0 } = {}) {
+const cardPath = (dayId, pid) => `${dayPath(dayId)}/cards/${pid}`;
+const answersPath = (dayId, pid) => `${dayPath(dayId)}/answers/${pid}`;
+
+// Starts (or resumes) a player's card, rolling the day first if nobody has. Returns the card.
+export async function startCard(today, pid, name, { assisted = false, delayMs = 0, rollerName = name } = {}) {
   const day = await loadDay(today);
   const existing = day?.cards?.[pid];
   if (existing?.startedAt && !existing.skipped) return existing;
+  const roll = day ? null : await rollFor(today, rollerName);
   const now = Date.now();
-  const card = {
-    name,
-    startedAt: now + delayMs,
-    answers: existing?.answers?.length ? existing.answers : Array(promptCount(today)).fill(''),
-    updatedAt: now,
-    skipped: false,
-  };
+  const card = { name, startedAt: now + delayMs, updatedAt: now, skipped: false };
   if (assisted) card.assisted = true;
+  const answers = existing?.answers?.length ? existing.answers : Array(promptCount(today)).fill('');
   // Timed cards: the database stamps the start itself (serverStartedAt), and
   // firestore.rules times the card from that, not from the phone's clock.
-  await db.setDocStamped(dayPath(today), { cards: { [pid]: card }, editing: pid }, {
-    mask: [`cards.${pid}`, 'editing'],
-    exists: true,
-    serverTime: assisted ? [] : [`cards.${pid}.serverStartedAt`],
-  });
+  await commitMaybeRolling(today, roll, [
+    assisted
+      ? { path: cardPath(today, pid), data: card }
+      : { path: cardPath(today, pid), data: card, exists: false, serverTime: ['serverStartedAt'] },
+    { path: answersPath(today, pid), data: { answers, updatedAt: now } },
+  ]);
   await loadDay(today);
-  return card;
+  return { ...card, answers };
 }
 
-// Every card write names its player in `editing`: firestore.rules checks that card.
-const cardWrite = (pid, card) => ({ cards: { [pid]: card }, editing: pid });
-
+/** Saves answers and/or card fields (doneAt, skipped, ...). */
 export async function saveCardFields(dayId, pid, fields) {
-  const f = { ...fields, updatedAt: Date.now() };
-  await writeDay(dayId, cardWrite(pid, f), [...Object.keys(f).map((k) => `cards.${pid}.${k}`), 'editing']);
+  const now = Date.now();
+  const { answers, ...rest } = fields;
+  const writes = [];
+  if (answers) writes.push({ path: answersPath(dayId, pid), data: { answers, updatedAt: now } });
+  const cardFields = { ...rest, updatedAt: now };
+  writes.push({ path: cardPath(dayId, pid), data: cardFields, mask: Object.keys(cardFields), exists: true });
+  await db.commit(writes);
+  const card = days[dayId]?.cards?.[pid];
+  if (card) Object.assign(card, fields, { updatedAt: now });
 }
 
-export async function setSkipped(today, pid, name, skipped) {
-  const card = days[today]?.cards?.[pid];
-  if (card) return saveCardFields(today, pid, { skipped });
-  return writeDay(today, cardWrite(pid, { name, assisted: true, skipped, answers: Array(promptCount(today)).fill(''), updatedAt: Date.now() }), [`cards.${pid}`, 'editing']);
+export async function setSkipped(today, pid, name, skipped, { rollerName = name } = {}) {
+  const day = await loadDay(today);
+  if (day?.cards?.[pid]) return saveCardFields(today, pid, { skipped });
+  const roll = day ? null : await rollFor(today, rollerName);
+  await commitMaybeRolling(today, roll, [
+    { path: cardPath(today, pid), data: { name, assisted: true, skipped, updatedAt: Date.now() } },
+  ]);
+  await loadDay(today);
 }
 
 // --- Review: flags, "same as" merges, admin overrides ----------------------
@@ -306,5 +398,8 @@ export async function setOverride(dayId, target, idx, points, by) {
 }
 
 async function writeDay(dayId, data, mask) {
-  return keep(dayId, await db.setDoc(dayPath(dayId), data, { mask, exists: true }));
+  const doc = await db.setDoc(dayPath(dayId), data, { mask, exists: true });
+  if (isOldLayout(doc)) return keep(dayId, doc);
+  // New layout: the day document holds only flags, merges and fixes; keep the rest.
+  return keep(dayId, { ...structuredClone(fetched[dayId] ?? {}), ...doc });
 }

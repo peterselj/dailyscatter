@@ -13,7 +13,8 @@ What you end up with: your own website for the game, with its own private data. 
 
 1. Go to console.firebase.google.com → **Add project**. Any name. You can turn Analytics off.
 2. **Build → Firestore Database → Create database**. Pick a location near you and choose **production mode**.
-3. Open the **Rules** tab, replace everything with the contents of [`firestore.rules`](../firestore.rules), and click **Publish**. The game can't read or write anything until you do.
+3. Open the **Rules** tab, replace everything with the contents of [`firestore.rules`](../firestore.rules), and click **Publish**. The game can't read or write anything until you do. (The rules carry your two codes' hashes, `familyHash()` and `adminHash()`: put in the same hashes as in step 3 below. `npm test` checks they match.)
+3b. **Build → Authentication → Get started → Sign-in method → Anonymous → Enable.** Each phone signs in quietly this way (no screen); it's how the rules tell phones apart.
 4. Click the gear → **Project settings → Your apps → Web** (`</>`), and register an app. It shows a `firebaseConfig` block. You need two values from it: `projectId` and `apiKey`.
 
 ## 3. Fill in your settings
@@ -86,6 +87,6 @@ Try it first without bothering anyone: add `?playtest` to the address. Practice 
 
 ## What to know before you rely on it
 
-- **Security is "family-grade."** There are no logins. The group code keeps strangers out of the app, and the database rules block deleting or re-rolling. Someone technical could still edit answers directly. Don't use it for anything that matters.
+- **Security is "family-grade."** There are no accounts or passwords. Each phone joins once with the family code, which the database itself checks, so strangers can't read or write anything. Players can't see each other's answers until their own card is locked, can't see the letter before they start, and can't change answers after the timer. Family members still trust each other on the rest: any phone can say it's any player. Don't use it for anything that matters.
 - **It's free at family scale.** A dozen players use a small fraction of Firebase's free tier. It isn't built for hundreds of groups in one database.
 - **The name.** This is a homemade game inspired by Scattergories, which is a Hasbro trademark. If you publish your copy, give it your own name and don't use theirs.

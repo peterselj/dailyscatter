@@ -528,10 +528,36 @@ try {
   await kenny.page.goto('/kenny.html#/day/2026-11-05');
   await kenny.page.waitForSelector('.day-head');
 
+  // A phone from before private answers: it knew the code and who it was, but has
+  // never joined the database. It asks for the code once, then goes straight in.
+  const before = await player('old-phone', ET('20:00', '2026-11-07'), '/', {
+    cookies: [],
+    origins: [{ origin: BASE, localStorage: [{ name: 'ds.fam', value: 'true' }, { name: 'ds.me', value: JSON.stringify({ id: 'zach', name: 'Zachary' }) }] }],
+  });
+  await before.page.waitForSelector('#code');
+  await before.page.fill('#code', 'petersel');
+  await before.page.click('text=Come on in');
+  await before.page.waitForSelector('.main .card');
+  assert.equal(await before.page.$('#name'), null, 'no name screen: it already knew who it was');
+  assert.match(await text(before.page), /Zachary|locked in|results/i);
+  log('A phone from before the update typed the family code once and went straight to Today');
+
+  // Days played before private answers keep everything in the day document; they still show.
+  const { encFields } = await import('../js/codec.js');
+  await fetch(`${BASE}/__mock/v1/projects/x/databases/(default)/documents/days/2026-11-04`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: encFields({ letter: 'W', prompts: ['A fruit', 'A color', 'A city', 'An animal', 'A drink'], rolledBy: 'Josh', rolledAt: ET('09:00', '2026-11-04').getTime(),
+      cards: { josh: { name: 'Josh', startedAt: ET('09:00', '2026-11-04').getTime(), answers: ['Watermelon', 'White', 'Warsaw', 'Walrus', 'Water'], skipped: false, updatedAt: 1 } } }) }),
+  });
+  await before.page.goto('/#/day/2026-11-04');
+  await before.page.waitForSelector('.day-head');
+  assert.match(await text(before.page), /Watermelon/);
+  log('A day played before the update (old layout) still shows its answers');
+
   // --- Playtest mode: works after 1pm, separate data, Reveal / Next day / Wipe.
   console.log('Playtest mode');
   const dump = async () => (await fetch(`${BASE}/__mock/dump`)).json();
-  const realBefore = JSON.stringify(Object.entries(await dump()).filter(([k]) => !k.startsWith('pt_')));
+  const realBefore = JSON.stringify(Object.entries(await dump()).filter(([k]) => !k.startsWith('pt_') && !k.startsWith('members/')));
   const p1 = await player('pt-josh', ET('14:00'), '/?playtest');
   p1.page.on('dialog', (d) => d.accept());
   await join(p1.page, 'Josh');
@@ -574,7 +600,7 @@ try {
   assert.match(await p1.page.innerText('.date'), /Friday, Nov 6/);
   log('"Next day" moved practice to Friday');
 
-  assert.equal(JSON.stringify(Object.entries(await dump()).filter(([k]) => !k.startsWith('pt_'))), realBefore, 'real games untouched');
+  assert.equal(JSON.stringify(Object.entries(await dump()).filter(([k]) => !k.startsWith('pt_') && !k.startsWith('members/'))), realBefore, 'real games untouched');
   log('Real game data was not touched');
 
   await p1.page.click('[data-act=pt-exit]');

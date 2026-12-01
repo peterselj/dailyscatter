@@ -277,17 +277,19 @@ test('every file reference carries the same version stamp', async () => {
   assert.equal(stamps.size, 1, `mixed versions: ${[...stamps].join(', ')}; run npm run stamp`);
 });
 
-test('firestore.rules knows the same helper players and special timers as the app', async () => {
+test('firestore.rules knows the same codes, helper player and special timers as the app', async () => {
   const fs = await import('node:fs');
-  const { ASSISTED_PLAYERS, TIMER_SECONDS } = await import('../js/config.js');
+  const C = await import('../js/config.js');
   const rules = fs.readFileSync('firestore.rules', 'utf8');
-  const helpers = rules.match(/function helperPlayers\(\) \{ return \[(.*?)\]; \}/)[1];
-  assert.deepEqual([...helpers.matchAll(/'([^']+)'/g)].map((m) => m[1]), ASSISTED_PLAYERS.map((p) => p.id), 'helperPlayers() in firestore.rules');
+  const fn = (name) => rules.match(new RegExp(`function ${name}\\(\\) \\{ return '([^']*)'; \\}`))?.[1];
+  assert.equal(fn('familyHash'), C.FAMILY_CODE_SHA256, 'familyHash() in firestore.rules');
+  assert.equal(fn('adminHash'), C.ADMIN_CODE_SHA256, 'adminHash() in firestore.rules');
+  assert.deepEqual([fn('helperId')], C.ASSISTED_PLAYERS.map((p) => p.id), 'helperId() in firestore.rules (one helper player)');
   const [, map, fallback] = rules.match(/function timerSeconds\(day\) \{ return \{(.*?)\}\.get\(day, (\d+)\); \}/);
   const inRules = Object.fromEntries([...map.matchAll(/'([^']+)': (\d+)/g)].map((m) => [m[1], Number(m[2])]));
   const inApp = Object.fromEntries(Object.entries(SPECIAL_CARDS).filter(([, c]) => c.timerSeconds).map(([d, c]) => [d, c.timerSeconds]));
   assert.deepEqual(inRules, inApp, 'timerSeconds() in firestore.rules');
-  assert.equal(Number(fallback), TIMER_SECONDS);
+  assert.equal(Number(fallback), C.TIMER_SECONDS);
 });
 
 test('ids and keys from the database are escaped before going into page attributes', async () => {

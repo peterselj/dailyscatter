@@ -1,16 +1,148 @@
 rules_version = '2';
 
 // Paste this into Firebase console > Firestore Database > Rules, then Publish.
+// (Needs Authentication > Sign-in method > Anonymous turned on.)
 //
-// There are no logins, so these rules can't tell family members apart. What they
-// do: allow only the collections the app uses, only the fields it writes, keep a
-// day's letter and prompts from being changed once rolled, never allow deleting
-// real games, and keep the clock honest: the database stamps when each card
-// starts, and answers can't change once the timer (plus a few minutes' grace)
-// runs out, after "I'm done", or after the day ends. Playtest data (pt_*)
-// follows the same rules but can be wiped.
+// Who's in: each phone signs in quietly (an anonymous Firebase account, no
+// screen) and joins once with the family code. These rules check the code
+// themselves, against its hash below, so nothing works without it. The admin
+// code, checked the same way, makes a phone the admin.
+//
+// Privacy: a player's answers can be read only once their own card is locked
+// (done, or out of time), or the day is over. The letter and categories can be
+// read only after you've started your card. Everyone can see who has started
+// and finished (that's the card itself; answers are kept separately).
+//
+// The clock: the database stamps when each card starts, and answers can't change
+// once the timer (plus a few minutes' grace) runs out, after "I'm done", or after
+// the day ends. Days played before this layout keep their cards inside the day
+// document, readable by the family and frozen. Playtest data (pt_*) follows the
+// same rules but can be wiped.
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // --- Keep these in step with js/config.js and js/prompts.js (a unit test checks) ---
+    function familyHash() { return '8ebbc3e9ad0150936227ea2a47829b7a2e2455af29781e4d74d1a8e8768abae3'; }  // FAMILY_CODE_SHA256
+    function adminHash() { return 'da42c6b9fc4b4a38df0eea4f67374bfb0c89732ccc95781b280016bf9b76c9cb'; }   // ADMIN_CODE_SHA256
+    function helperId() { return 'kenny'; }        // ASSISTED_PLAYERS: no timer, can skip
+    function timerSeconds(day) { return {'2026-11-22': 360}.get(day, 180); } // special cards' timerSeconds, else TIMER_SECONDS
+    function grace() { return duration.value(3, 'm'); }            // slow networks, the last save after "Time's up"
+
+    // --- Who's asking ---
+    function signedIn() { return request.auth != null; }
+    function me() { return /databases/$(database)/documents/members/$(request.auth.uid); }
+    function isMember() { return signedIn() && exists(me()); }
+    function myPid() { return get(me()).data.get('pid', ''); }
+    function isAdmin() { return isMember() && get(me()).data.get('admin', false) == true; }
+    function hashIs(code, hash) { return code is string && code.size() <= 200 && hashing.sha256(code).toHexString().lower() == hash; }
+
+    // A phone joins with the family code (sent trimmed and lowercased, as the app
+    // hashes it), says which player it is, and becomes admin only with the admin code.
+    function memberOk(uid) {
+      let d = request.resource.data;
+      return signedIn() && request.auth.uid == uid
+        && d.keys().hasOnly(['code', 'pid', 'admin', 'adminCode', 'at'])
+        && hashIs(d.code, familyHash())
+        && (!('pid' in d) || (d.pid is string && d.pid.matches('^[a-z][a-z0-9]{0,23}$')))
+        && (d.get('admin', false) == false || hashIs(d.get('adminCode', ''), adminHash()));
+    }
+    match /members/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if memberOk(uid);
+      allow delete: if signedIn() && request.auth.uid == uid; // the posting job leaves after each run
+      allow list: if false;
+    }
+
+    // --- Time ---
+    // The end of a day: midnight Eastern is 04:00 or 05:00 UTC the next morning; allow the later.
+    function dayEnd(day) {
+      let p = day.split('-');
+      return timestamp.date(int(p[0]), int(p[1]), int(p[2])) + duration.value(29, 'h');
+    }
+    function clockPath() { return /databases/$(database)/documents/pt_meta/clock; }
+    // Practice runs ahead of the real calendar by pt_meta/clock's dayShift days.
+    function gameTime(col) {
+      return col == 'pt_days' && exists(clockPath())
+        ? request.time + duration.value(get(clockPath()).data.dayShift, 'd')
+        : request.time;
+    }
+    function dayPath(col, day) { return /databases/$(database)/documents/$(col)/$(day); }
+    function dealPath(col, day) { return /databases/$(database)/documents/$(col)/$(day)/deal/card; }
+    function cardPath(col, day, pid) { return /databases/$(database)/documents/$(col)/$(day)/cards/$(pid); }
+    // Over: past midnight, or (practice) someone tapped Reveal.
+    function dayOver(col, day) {
+      return gameTime(col) > dayEnd(day)
+        || (col == 'pt_days' && exists(dayPath(col, day)) && get(dayPath(col, day)).data.get('revealedAt', null) != null);
+    }
+
+    // --- What you can see ---
+    function myCardStarted(col, day) { return myPid() != '' && exists(cardPath(col, day, myPid())); }
+    function myCardLocked(col, day) {
+      let p = cardPath(col, day, myPid());
+      return myCardStarted(col, day)
+        && (get(p).data.get('doneAt', null) != null
+          || (get(p).data.get('serverStartedAt', null) != null
+            && request.time > get(p).data.serverStartedAt + duration.value(timerSeconds(day), 's') + grace()));
+    }
+    function canSeeDeal(col, day) {
+      return isAdmin() || dayOver(col, day) || myCardStarted(col, day) || exists(cardPath(col, day, helperId()));
+    }
+    function canSeeAnswers(col, day) { return isAdmin() || dayOver(col, day) || myCardLocked(col, day); }
+
+    // --- Rolling the day: the day, its letter and categories, and the roller's own card, together ---
+    function dayCreateOk(col, day) {
+      return day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['rolledBy', 'rolledAt', 'title'])
+        && existsAfter(dealPath(col, day))
+        && ((myPid() != '' && existsAfter(cardPath(col, day, myPid()))) || existsAfter(cardPath(col, day, helperId())));
+    }
+    function dealOk(col, day, doc) {
+      let d = request.resource.data;
+      return doc == 'card' && !exists(dayPath(col, day)) && existsAfter(dayPath(col, day))
+        && d.keys().hasOnly(['letter', 'prompts', 'title'])
+        && d.letter is string && d.letter.matches('^[A-Z]$')
+        && d.prompts is list && d.prompts.size() == 5;
+    }
+    // Afterwards only challenges, "same as" merges and (admin only) score fixes change.
+    // Old days' letter, prompts and cards (inside the day document) are frozen.
+    function dayUpdateOk(col, day, extra) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly(['flags', 'merges', 'overrides'].concat(extra))
+        && (!('overrides' in changed) || isAdmin());
+    }
+
+    // --- A card: who, and when they started and finished (answers are kept separately) ---
+    // Starting, the database stamps serverStartedAt itself; after that the start
+    // can't move, and "I'm done" can't be taken back. Helper players aren't timed.
+    function cardOk(col, day, pid) {
+      let was = resource == null ? {} : resource.data;
+      let card = request.resource.data;
+      return (pid == myPid() || pid == helperId())
+        && card.keys().hasOnly(['name', 'startedAt', 'serverStartedAt', 'updatedAt', 'skipped', 'assisted', 'doneAt'])
+        && request.time < dayEnd(day) + grace()
+        && (pid == helperId() || (
+          card.get('assisted', false) == false && card.get('skipped', false) == false
+          && (was.get('serverStartedAt', null) == null
+            ? card.get('serverStartedAt', null) == request.time && card.get('startedAt', null) is int && card.get('doneAt', null) == null
+            : card.get('serverStartedAt', null) == was.serverStartedAt
+              && card.get('startedAt', null) == was.get('startedAt', null)
+              && (was.get('doneAt', null) == null || card.get('doneAt', null) == was.doneAt))));
+    }
+
+    // --- Answers: only while your card's clock runs (and not after "I'm done") ---
+    function answersOk(col, day, pid) {
+      let d = request.resource.data;
+      let card = cardPath(col, day, pid);
+      return (pid == myPid() || pid == helperId())
+        && d.keys().hasOnly(['answers', 'updatedAt'])
+        && d.answers is list && d.answers.size() <= 12
+        && existsAfter(card)
+        && ((resource != null && d.answers == resource.data.answers)
+          || (request.time < dayEnd(day) + grace()
+            && !(exists(card) && get(card).data.get('doneAt', null) != null)
+            && (pid == helperId()
+              || request.time < getAfter(card).data.serverStartedAt + duration.value(timerSeconds(day), 's') + grace())));
+    }
 
     function playerOk(id) {
       return id.matches('^[a-z][a-z0-9]{0,23}$')
@@ -18,145 +150,97 @@ service cloud.firestore {
         && request.resource.data.name is string
         && request.resource.data.name.size() <= 30;
     }
-
-    // The first person of the day rolls the letter.
-    function rollOk(day) {
-      return day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
-        && request.resource.data.keys().hasOnly(['letter', 'prompts', 'rolledBy', 'rolledAt', 'title'])
-        && request.resource.data.letter is string
-        && request.resource.data.letter.matches('^[A-Z]$')
-        && request.resource.data.prompts is list
-        && request.resource.data.prompts.size() == 5;
-    }
-
-    // Cards, flags, "same as" merges and admin overrides are added later,
-    // but the roll itself can't be redone.
-    function dayUpdateOk(day, extraKeys) {
-      return request.resource.data.keys().hasOnly(
-          ['letter', 'prompts', 'rolledBy', 'rolledAt', 'title', 'cards', 'flags', 'merges', 'overrides', 'editing'].concat(extraKeys))
-        && request.resource.data.letter == resource.data.letter
-        && request.resource.data.prompts == resource.data.prompts
-        && request.resource.data.rolledAt == resource.data.rolledAt
-        && cardsOk(day);
-    }
-
-    // --- Cards and the clock ---
-    // Keep these two in step with js/config.js and js/prompts.js (a unit test checks).
-    function helperPlayers() { return ['kenny']; }                 // ASSISTED_PLAYERS: no timer
-    function timerSeconds(day) { return {'2026-11-22': 360}.get(day, 180); } // special cards' timerSeconds, else TIMER_SECONDS
-    function grace() { return duration.value(3, 'm'); }            // slow networks, the last save after "Time's up"
-
-    // The end of the day: midnight Eastern is 04:00 or 05:00 UTC the next morning; allow the later.
-    function dayEnd(day) {
-      let p = day.split('-');
-      return timestamp.date(int(p[0]), int(p[1]), int(p[2])) + duration.value(29, 'h');
-    }
-
-    // Each write changes at most one card and names it in `editing`, so the rules
-    // know which card to check. No card is ever removed.
-    function cardsOk(day) {
-      let before = resource.data.get('cards', {});
-      let after = request.resource.data.get('cards', {});
-      let pid = request.resource.data.get('editing', '');
-      let changed = after.diff(before).affectedKeys();
-      return changed.size() == 0 || (
-        after.keys().hasAll(before.keys())
-        && changed.hasOnly([pid])
-        && cardOk(day, pid, before.get(pid, {}), after[pid]));
-    }
-
-    function cardOk(day, pid, was, card) {
-      return card.keys().hasOnly(['name', 'startedAt', 'serverStartedAt', 'answers', 'updatedAt', 'skipped', 'assisted', 'doneAt'])
-        && request.time < dayEnd(day) + grace()
-        && (pid in helperPlayers() || timedCardOk(day, was, card));
-    }
-
-    // A timed card. Starting it, the database stamps serverStartedAt itself;
-    // after that the start can't move, and answers can change only until the
-    // timer (plus grace) runs out, and not at all after "I'm done".
-    function timedCardOk(day, was, card) {
-      let started = was.get('serverStartedAt', null);
-      return card.get('assisted', false) == false
-        && card.get('skipped', false) == false
-        && (started == null
-          ? (was.get('startedAt', null) == null
-            // Starting now.
-            ? card.get('serverStartedAt', null) == request.time && card.get('startedAt', null) is int
-            // Started before the clock rules (no stamp): it can be finished today, as it was.
-            : !('serverStartedAt' in card) && card.get('startedAt', null) == was.startedAt)
-          : card.get('serverStartedAt', null) == started
-            && card.get('startedAt', null) == was.get('startedAt', null)
-            && (was.get('doneAt', null) == null || card.get('doneAt', null) == was.doneAt)
-            && (card.get('answers', null) == was.get('answers', null)
-              || (was.get('doneAt', null) == null
-                && request.time < started + duration.value(timerSeconds(day), 's') + grace())));
-    }
-
-    // --- The real game ---
-    match /players/{id} {
-      allow read: if true;
-      allow create, update: if playerOk(id);
-      allow delete: if false;
-    }
-    match /days/{day} {
-      allow read: if true;
-      allow create: if rollOk(day);
-      allow update: if dayUpdateOk(day, []);
-      allow delete: if false;
-    }
-
     // Who counts toward "everyone's done" (set by the admin in Settings).
     function familyOk() {
       return request.resource.data.keys().hasOnly(['members', 'updatedAt'])
         && request.resource.data.members is list
         && request.resource.data.members.size() <= 30;
     }
-    match /meta/family {
-      allow read: if true;
-      allow create, update: if familyOk();
-      allow delete: if false;
-    }
-
     // WhatsApp posting job: one record per posted day (or week), so nothing is posted twice.
     function postOk() {
       return request.resource.data.keys().hasOnly(['status', 'at', 'attempts', 'error'])
         && request.resource.data.status in ['sending', 'sent', 'failed'];
     }
+
+    // --- The real game ---
+    match /players/{id} {
+      allow read: if isMember();
+      allow create, update: if isMember() && playerOk(id);
+      allow delete: if false;
+    }
+    match /days/{day} {
+      allow read: if isMember();
+      allow create: if isMember() && dayCreateOk('days', day);
+      allow update: if isMember() && dayUpdateOk('days', day, []);
+      allow delete: if false;
+      match /deal/{doc} {
+        allow get: if isMember() && canSeeDeal('days', day);
+        allow create: if isMember() && dealOk('days', day, doc);
+        allow list, update, delete: if false;
+      }
+      match /cards/{pid} {
+        allow read: if isMember();
+        allow create, update: if isMember() && cardOk('days', day, pid);
+        allow delete: if false;
+      }
+      match /answers/{pid} {
+        allow get: if isMember() && (pid == myPid() || pid == helperId() || canSeeAnswers('days', day));
+        allow list: if isMember() && canSeeAnswers('days', day);
+        allow create, update: if isMember() && answersOk('days', day, pid);
+        allow delete: if false;
+      }
+    }
+    match /meta/family {
+      allow read: if isMember();
+      allow create, update: if isAdmin() && familyOk();
+      allow delete: if false;
+    }
     match /posts/{id} {
-      allow read: if true;
-      allow create, update: if postOk();
+      allow read: if isMember();
+      allow create, update: if isAdmin() && postOk();
       allow delete: if false;
     }
 
-    // --- Playtest (practice) data ---
+    // --- Playtest (practice) data: same rules, and it can be wiped ---
     match /pt_players/{id} {
-      allow read: if true;
-      allow create, update: if playerOk(id);
-      allow delete: if true;
+      allow read, delete: if isMember();
+      allow create, update: if isMember() && playerOk(id);
     }
     match /pt_days/{day} {
-      allow read: if true;
-      allow create: if rollOk(day);
-      allow update: if dayUpdateOk(day, ['revealedAt']);
-      allow delete: if true;
+      allow read, delete: if isMember();
+      allow create: if isMember() && dayCreateOk('pt_days', day);
+      allow update: if isMember() && dayUpdateOk('pt_days', day, ['revealedAt']);
+      match /deal/{doc} {
+        allow get: if isMember() && canSeeDeal('pt_days', day);
+        allow list, delete: if isMember();
+        allow create: if isMember() && dealOk('pt_days', day, doc);
+      }
+      match /cards/{pid} {
+        allow read, delete: if isMember();
+        allow create, update: if isMember() && cardOk('pt_days', day, pid);
+      }
+      match /answers/{pid} {
+        allow get: if isMember() && (pid == myPid() || pid == helperId() || canSeeAnswers('pt_days', day));
+        allow list: if isMember() && canSeeAnswers('pt_days', day);
+        allow delete: if isMember();
+        allow create, update: if isMember() && answersOk('pt_days', day, pid);
+      }
     }
     match /pt_meta/family {
-      allow read: if true;
-      allow create, update: if familyOk();
-      allow delete: if true;
+      allow read, delete: if isMember();
+      allow create, update: if isMember() && familyOk();
     }
     match /pt_posts/{id} {
-      allow read: if true;
-      allow create, update: if postOk();
-      allow delete: if true;
+      allow read, delete: if isMember();
+      allow create, update: if isMember() && postOk();
     }
     match /pt_meta/clock {
-      allow read: if true;
-      allow create, update: if request.resource.data.keys().hasOnly(['dayShift'])
+      allow read, delete: if isMember();
+      allow create, update: if isMember()
+        && request.resource.data.keys().hasOnly(['dayShift'])
         && request.resource.data.dayShift is int
         && request.resource.data.dayShift >= 0
         && request.resource.data.dayShift < 400;
-      allow delete: if true;
     }
   }
 }

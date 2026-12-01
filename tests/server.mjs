@@ -10,6 +10,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
 
 let docs = new Map();
+let accounts = 0; // fake sign-ins handed out
 let fakeVersion = null; // tests: pretend a newer release is live
 // Fake GREEN-API (WhatsApp) for testing the posting job.
 let sent = [];
@@ -126,7 +127,8 @@ async function proxy(req, res, url, body) {
     return send(res, 200, out);
   }
   const r = await fetch(`http://${EMULATOR}${url.pathname.replace('/__mock', '')}${url.search}`, {
-    method: req.method, body: body || undefined, headers: body ? { 'Content-Type': 'application/json' } : {},
+    method: req.method, body: body || undefined,
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}) },
   });
   res.writeHead(r.status, { 'Content-Type': 'application/json' });
   res.end(await r.text());
@@ -138,6 +140,27 @@ export function createServer() {
     let body = '';
     for await (const chunk of req) body += chunk;
     if (url.pathname === '/__mock/reset') { docs = new Map(); sent = []; failSends = 0; waState = 'authorized'; stats.writes = stats.reads = 0; return send(res, 200, {}); }
+    // With FIREBASE_AUTH_EMULATOR_HOST set (and FIRESTORE_EMULATOR_HOST), sign-in goes to Google's
+    // Auth emulator, so the Firestore emulator checks real tokens against firestore.rules.
+    const AUTH_EMU = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+    if (AUTH_EMU && url.pathname.startsWith('/__mock/auth/')) {
+      const target = url.pathname.endsWith('/token')
+        ? `http://${AUTH_EMU}/securetoken.googleapis.com/v1/token${url.search}`
+        : `http://${AUTH_EMU}/identitytoolkit.googleapis.com/v1/accounts:${url.pathname.split(/accounts:|\//).pop()}${url.search}`;
+      const r = await fetch(target, { method: 'POST', body, headers: { 'Content-Type': req.headers['content-type'] || 'application/json' } });
+      res.writeHead(r.status, { 'Content-Type': 'application/json' });
+      return res.end(await r.text());
+    }
+    // Fake Firebase sign-in (js/auth.js): every new phone gets a new anonymous account.
+    if (url.pathname === '/__mock/auth/accounts:delete') return send(res, 200, {});
+    if (url.pathname === '/__mock/auth/signUp' || url.pathname === '/__mock/auth/accounts:signUp') {
+      const uid = `u${++accounts}`;
+      return send(res, 200, { localId: uid, idToken: `mock.${uid}`, refreshToken: `refresh.${uid}`, expiresIn: '3600' });
+    }
+    if (url.pathname === '/__mock/auth/token') {
+      const uid = new URLSearchParams(body).get('refresh_token')?.replace(/^refresh\./, '') ?? '';
+      return send(res, 200, { user_id: uid, id_token: `mock.${uid}`, refresh_token: `refresh.${uid}`, expires_in: '3600' });
+    }
     if (url.pathname === '/__mock/sent') return send(res, 200, sent);
     if (url.pathname === '/__mock/fail-send') { failSends = Number(url.searchParams.get('n') || 0); return send(res, 200, {}); }
     if (url.pathname === '/__mock/wa-state') { waState = url.searchParams.get('s') || 'authorized'; return send(res, 200, {}); }
