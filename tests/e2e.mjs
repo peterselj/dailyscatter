@@ -619,6 +619,19 @@ try {
   assert.match(await p1.page.innerText('.date'), /Thursday, Nov 5/);
   log('Wipe cleared practice days and reset the date');
 
+  // Theme week: Wed Dec 16 is in Sports week.
+  const fan = await player('fan', ET('09:00', '2026-12-16'));
+  await join(fan.page, 'Theo');
+  assert.match(await text(fan.page), /Sports week! Every category this week is about sports/);
+  await shot(fan.page, '18-theme-week-card');
+  await fan.page.click('[data-act=start]');
+  await runUntil(fan.page, '.play .answers');
+  const TL = (await fan.page.innerText('.play .letter-tile')).trim();
+  assert.ok('BCDMPST'.includes(TL) && TL.length === 1, `friendly letter, got ${TL}`);
+  assert.match(await text(fan.page), /Something at a gym/);
+  await shot(fan.page, '19-theme-week-play');
+  log(`Sports week: the note shows, the card deals sports prompts, and the letter (${TL}) is a friendly one`);
+
   const stats = await (await fetch(`${BASE}/__mock/stats`)).json();
   log(`Database usage for the whole test: ${stats.reads} reads, ${stats.writes} writes`);
 

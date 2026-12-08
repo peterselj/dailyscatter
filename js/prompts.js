@@ -1,6 +1,6 @@
 // The prompt pool, letters, and how a day's card is chosen.
 //
-import { TIMER_SECONDS } from './config.js?v=202612011147';
+import { TIMER_SECONDS } from './config.js?v=202612082124';
 
 // To add a special card (a birthday, a holiday), add an entry to SPECIAL_CARDS
 // keyed by date. Give it 5 prompts (or more for a long card, see below);
@@ -64,6 +64,90 @@ export const SPECIAL_CARDS = {
   // },
 };
 
+// Theme weeks: every 4th week (Monday to Sunday) has a theme, starting with
+// THEMES_START. Two kinds, in THEMES below, played in order:
+//   prompts: 35 categories on one subject, dealt 5 a day in the order written.
+//            The normal list pauses that week, so nothing in it is skipped.
+//   letter:  the same letter every day (pick from FRIENDLY_LETTERS); the
+//            categories are the normal ones.
+// Every theme week rolls its letters from FRIENDLY_LETTERS only. Once the list
+// runs out, theme weeks become letter weeks, cycling through FRIENDLY_LETTERS,
+// until more themes are added at the end. A theme's prompts are saved day by
+// day as they're played, so edit only weeks that haven't started.
+// A good themed category still works for almost any letter: "Something you
+// throw", not "An NFL team".
+export const THEMES_START = '2026-12-14'; // a Monday
+const THEME_EVERY = 4; // weeks
+export const FRIENDLY_LETTERS = 'BCDMPST'.split('');
+
+export const THEMES = [
+  { // 2026-12-14
+    title: 'Sports week',
+    note: 'Sports week! Every category this week is about sports.',
+    prompts: [
+      'A sport', 'Something you yell at a game', 'A word about exercise', 'Something in a locker room', 'A reason a game gets cancelled',
+      'Sports equipment', 'A food at a ballpark', 'A famous athlete (any sport)', 'Something a referee does', 'A team mascot (real or made up)',
+      'Something at a gym', 'A team name (any sport)', 'Something you do to warm up', 'A sports injury', 'Something on a scoreboard',
+      'An Olympic event', 'Something at a football game', 'A nickname for a player', 'Something at a tailgate', 'Something that has a net',
+      'Something you win', 'A game kids play', 'Something a coach would say', 'A sports movie', 'Something sweaty',
+      'A winter activity', 'Something in a gym bag', 'A way to lose a game', 'Something a fan wears', 'A famous coach or manager',
+      'Something at a pool', 'Something you do at halftime', 'A word for winning big', 'Something you throw', 'Something at a bowling alley',
+    ],
+  },
+  { // 2027-01-11
+    title: 'Wildlife week',
+    note: 'Wildlife week! Every category this week is about animals and the outdoors.',
+    prompts: [
+      'An animal', 'Something you find in the woods', 'A sound an animal makes', 'Something with stripes or spots', 'Something an animal eats',
+      'A bird', 'A sea creature', 'Something at the zoo', 'An animal you would not want as a pet', 'A place animals live',
+      'Something with a tail', 'An insect or bug', 'Something with wings', 'A word to describe a cat', "Something you'd see on a safari",
+      'A farm animal', 'A famous animal (real or fictional)', 'A name for a pet', 'A national park or wild place', 'An animal that would win a fight',
+      'Something found in the ocean', 'Something that stings or bites', 'A dog breed', 'Something you need to go camping', 'An animal on a sports logo',
+      'A reptile or amphibian', 'Something you pack for a hike', 'A cartoon animal', 'Something with claws, horns or antlers', "An animal that's fast",
+      'A fish or seafood', 'Something at a pet store', 'Something furry', 'Something in a backyard', "An animal you'd want to be",
+    ],
+  },
+  { // 2027-02-08
+    title: 'Winter week',
+    note: 'Winter week! Every category this week is about the cold months.',
+    prompts: [
+      'Something cold', 'Something you wear in winter', 'A word to describe snow', 'Something you bake', 'A hot drink',
+      'A winter activity', 'Something you do when it snows', 'Something that melts', 'Something at a ski lodge', 'A reason to stay inside',
+      'Something you light', 'Something in a coat pocket', 'A soup or stew', "Something that's fluffy", "Something you'd find at a cabin",
+      'Something you do by the fire', 'Something slippery', "Something that's white", 'Something you shovel or scrape', 'A cozy movie',
+      'Something warm', 'Something you pack for a ski trip', "Something you'd see in a snowstorm", 'Something in a slow cooker', 'A place to go in winter',
+      'Something you do when the power goes out', 'Something you do when you have a cold', 'A game for a snow day', 'Something knitted', 'Something at an ice rink',
+      'Something that sparkles', 'A sound you hear in winter', 'A cozy place in your house', "Something you'd find in a mudroom", 'A sign spring is coming',
+    ],
+  },
+  { // 2027-03-08
+    title: 'D week',
+    note: 'D week! Every card this week starts with D.',
+    letter: 'D',
+  },
+];
+
+// The theme for a week (by its Monday), or null.
+export function themeFor(weekId) {
+  const days = Math.round((Date.parse(`${weekId}T12:00:00Z`) - Date.parse(`${THEMES_START}T12:00:00Z`)) / 86400e3);
+  const weeks = days / 7;
+  if (!(weeks >= 0) || weeks % THEME_EVERY) return null;
+  const n = weeks / THEME_EVERY;
+  if (n < THEMES.length) return THEMES[n];
+  const done = THEMES.map((t) => t.letter).filter(Boolean);
+  const order = [...FRIENDLY_LETTERS.filter((l) => !done.includes(l)), ...FRIENDLY_LETTERS.filter((l) => done.includes(l))];
+  const letter = order[(n - THEMES.length) % order.length];
+  return { title: `${letter} week`, note: `${letter} week! Every card this week starts with ${letter}.`, letter };
+}
+
+// The theme for the week a day is in, unless a special card has that day.
+export function dayTheme(dayId) {
+  if (SPECIAL_CARDS[dayId]) return null;
+  const d = new Date(`${dayId}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return themeFor(d.toISOString().slice(0, 10));
+}
+
 // How many categories and how many seconds a day's card has.
 export const promptCount = (dayId) => Math.max(5, SPECIAL_CARDS[dayId]?.prompts?.length ?? 5);
 export const timerFor = (dayId) => SPECIAL_CARDS[dayId]?.timerSeconds ?? TIMER_SECONDS;
@@ -72,7 +156,7 @@ export const timerFor = (dayId) => SPECIAL_CARDS[dayId]?.timerSeconds ?? TIMER_S
 // day.special (see withSpecial); the database never stores them.
 export function specialRules(dayId) {
   const c = SPECIAL_CARDS[dayId];
-  if (!c) return null;
+  if (!c) { const t = dayTheme(dayId); return t ? { note: t.note } : null; }
   const { letters, dupesOk, bonus, bonusLabel, note, theme } = c;
   if (!letters && !dupesOk && !bonus && !note && !theme) return null;
   return { letters, dupesOk: !!dupesOk, bonus, bonusLabel, note, theme };
@@ -246,12 +330,18 @@ export function promptsFor(dayId, weekId, weekdayIdx) {
     const deck = shuffled(PROMPTS, `week:${weekId}`);
     return deck.slice(weekdayIdx * 5, weekdayIdx * 5 + 5);
   }
-  const weekNo = Math.round((Date.parse(`${weekId}T12:00:00Z`) - Date.parse(`${CYCLES_START}T12:00:00Z`)) / (7 * 86400e3));
+  const theme = themeFor(weekId);
+  if (theme?.prompts) return theme.prompts.slice(weekdayIdx * 5, weekdayIdx * 5 + 5);
+  // The cycle pauses for themed weeks: count only the normal weeks since CYCLES_START.
+  let weekNo = Math.round((Date.parse(`${weekId}T12:00:00Z`) - Date.parse(`${CYCLES_START}T12:00:00Z`)) / (7 * 86400e3));
+  for (let w = THEMES_START; w < weekId; w = nextMonday(w, THEME_EVERY)) if (themeFor(w)?.prompts) weekNo--;
   const weeksPerCycle = Math.max(1, Math.floor(PROMPTS.length / PER_WEEK));
   const deck = shuffled(PROMPTS, `cycle:${Math.floor(weekNo / weeksPerCycle)}`);
   const start = (weekNo % weeksPerCycle) * PER_WEEK + weekdayIdx * 5;
   return deck.slice(start, start + 5);
 }
+
+const nextMonday = (w, weeks) => new Date(Date.parse(`${w}T12:00:00Z`) + weeks * 7 * 86400e3).toISOString().slice(0, 10);
 
 // Safety net for when the list is edited mid-week: swap out any prompt that was
 // already played this week for one that wasn't. Same result on every phone.
@@ -263,8 +353,8 @@ export function swapRepeats(prompts, usedThisWeek, seed) {
 }
 
 // Pick a random letter that hasn't been used yet this week.
-export function rollLetter(usedThisWeek = [], random = Math.random) {
-  const pool = LETTERS.filter((l) => !usedThisWeek.includes(l));
-  const from = pool.length ? pool : LETTERS;
+export function rollLetter(usedThisWeek = [], random = Math.random, letters = LETTERS) {
+  const pool = letters.filter((l) => !usedThisWeek.includes(l));
+  const from = pool.length ? pool : letters;
   return from[Math.floor(random() * from.length)];
 }
