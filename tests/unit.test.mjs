@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalize, matchKey, isValid, basePoints, scoreDay, scoreWeek, mergeKey, overrideKey, flagKey, applyNames } from '../js/scoring.js';
 import * as T from '../js/time.js';
-import { PROMPTS, LETTERS, SPECIAL_CARDS, promptsFor, rollLetter, swapRepeats, withSpecial, letterShort, letterWords, promptCount, timerFor } from '../js/prompts.js';
+import { PROMPTS, LETTERS, SPECIAL_CARDS, promptsFor, rollLetter, swapRepeats, withSpecial, letterShort, letterWords, promptCount, timerFor, THEMES, FRIENDLY_LETTERS, themeFor, dayTheme, specialRules } from '../js/prompts.js';
 import { encFields, decFields } from '../js/codec.js';
 import { resultsText, nudgeText, weekText } from '../js/share.js';
 import { highlights, streaks, hallOfFame } from '../js/stats.js';
@@ -458,13 +458,15 @@ test('renames show everywhere, including old days', () => {
 test('prompts: no repeats for 8 weeks from the cycle start; older weeks unchanged', () => {
   const seen = new Set();
   let n = 0;
-  for (let w = 0; w < 8; w++) {
+  for (let w = 0, normal = 0; normal < 8; w++) {
     const wid = T.addDays('2026-11-16', w * 7);
+    if (themeFor(wid)?.prompts) continue; // the cycle pauses for themed weeks
+    normal++;
     T.weekDays(wid).forEach((d, i) => promptsFor(d, wid, i).forEach((p) => { seen.add(p); n++; }));
   }
   assert.equal(n, 280);
   assert.equal(seen.size, 280, 'no prompt repeats within the 8-week cycle');
-  const wk9 = T.addDays('2026-11-16', 56);
+  const wk9 = T.addDays('2026-11-16', 63); // 8 normal weeks + Sports week
   assert.equal(promptsFor(wk9, wk9, 0).length, 5, 'next cycle deals again');
   assert.deepEqual(promptsFor('2026-11-23', '2026-11-23', 2), promptsFor('2026-11-23', '2026-11-23', 2), 'same for everyone');
   // If the list is edited mid-week, anything already played this week is swapped out.
@@ -564,4 +566,84 @@ test('codec round-trips nested values', () => {
   const v = { letter: 'G', n: 3, x: 1.5, ok: true, none: null, list: ['a', ''], empty: [], cards: { josh: { answers: ['G1'], startedAt: 1762300000000 } }, m: {} };
   assert.deepEqual(decFields(encFields(v)), v);
   assert.deepEqual(encFields({ n: 3 }), { n: { integerValue: '3' } });
+});
+
+// --- Theme weeks ---------------------------------------------------------------
+
+test('theme weeks: Dec 14 first, then every 4th week; none in between', () => {
+  assert.equal(themeFor('2026-12-14')?.title, 'Sports week');
+  assert.equal(themeFor('2026-12-07'), null, 'nothing before the start');
+  for (const off of [1, 2, 3, 5, 6, 7]) assert.equal(themeFor(T.addDays('2026-12-14', off * 7)), null, `week +${off}`);
+  for (let k = 0; k < 20; k++) assert.ok(themeFor(T.addDays('2026-12-14', k * 28)), `theme week ${k} exists, even past the written list`);
+  assert.equal(themeFor('2026-12-16'), null, 'takes a week id (a Monday), not a day');
+});
+
+test('theme weeks: each written theme deals 35 different prompts; letter weeks use a friendly letter', () => {
+  for (const [i, t] of THEMES.entries()) {
+    assert.ok(t.title && t.note, `theme ${i} has a title and a note`);
+    if (t.prompts) {
+      assert.equal(t.prompts.length, 35, `${t.title}: 35 prompts`);
+      assert.equal(new Set(t.prompts).size, 35, `${t.title}: no repeats`);
+      assert.ok(!t.letter, `${t.title}: letter is rolled`);
+    } else assert.ok(FRIENDLY_LETTERS.includes(t.letter), `${t.title}: friendly letter`);
+  }
+  for (let k = 0; k < 20; k++) {
+    const t = themeFor(T.addDays('2026-12-14', k * 28));
+    if (t.letter) assert.ok(FRIENDLY_LETTERS.includes(t.letter));
+  }
+  assert.ok(!/christmas/i.test(JSON.stringify(THEMES)));
+});
+
+test('theme weeks: a themed week deals its own prompts, in order', () => {
+  const wid = '2026-12-14';
+  const t = themeFor(wid);
+  const week = T.weekDays(wid).flatMap((d, i) => promptsFor(d, wid, i));
+  assert.deepEqual(week, t.prompts);
+});
+
+test('theme weeks: the normal cycle pauses for them, so nothing is skipped or repeated', () => {
+  assert.deepEqual(promptsFor('2026-12-07', '2026-12-07', 0),
+    ['A relative (aunt, cousin...)', 'Something square', 'Something in a hotel', 'A villain or monster', 'Something you do on a rainy day'], 'weeks before are unchanged');
+  assert.deepEqual(promptsFor('2026-12-21', '2026-12-21', 0),
+    ['A lie people tell', 'Something you sit on', 'An actor or actress', "A children's book", 'Something you are allergic to'], 'the week after gets what the theme week displaced');
+  const seen = new Set();
+  let n = 0;
+  for (let w = 0, normal = 0; normal < 9; w++) {
+    const wid = T.addDays('2026-11-16', w * 7);
+    if (themeFor(wid)?.prompts) continue;
+    normal++;
+    T.weekDays(wid).forEach((d, i) => promptsFor(d, wid, i).forEach((p) => { seen.add(p); n++; }));
+  }
+  assert.equal(seen.size, n, 'no pool prompt repeats across a full cycle of normal weeks');
+});
+
+test('theme weeks: letters come from the friendly set, no repeats', () => {
+  const used = [];
+  for (let i = 0; i < 7; i++) used.push(rollLetter(used, Math.random, FRIENDLY_LETTERS));
+  assert.deepEqual([...used].sort(), [...FRIENDLY_LETTERS].sort());
+  for (const l of FRIENDLY_LETTERS) assert.ok(LETTERS.includes(l));
+});
+
+test('theme weeks: the note shows on the card; a special card on that day wins', () => {
+  assert.match(specialRules('2026-12-16').note, /sports/i);
+  assert.equal(specialRules('2026-12-21'), null);
+  assert.equal(dayTheme('2026-12-16')?.title, 'Sports week');
+  assert.equal(dayTheme('2026-11-22'), null);
+});
+
+test('theme weeks: no themed prompt is also in the normal list, so none repeats around a theme week', () => {
+  const pool = new Set(PROMPTS.map((p) => p.toLowerCase()));
+  for (const t of THEMES.filter((x) => x.prompts)) {
+    const both = t.prompts.filter((p) => pool.has(p.toLowerCase()));
+    assert.deepEqual(both, [], `${t.title} shares prompts with PROMPTS`);
+  }
+});
+
+test('theme weeks: a mid-week swap stays on theme', () => {
+  const theme = themeFor('2026-12-14').prompts;
+  const wed = theme.slice(10, 15);
+  const fixed = swapRepeats(wed, [wed[2]], '2026-12-16', theme);
+  assert.notEqual(fixed[2], wed[2]);
+  assert.ok(theme.includes(fixed[2]), `got ${fixed[2]}`);
+  assert.equal(new Set(fixed).size, 5);
 });

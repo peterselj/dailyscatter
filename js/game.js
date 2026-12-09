@@ -1,13 +1,13 @@
 // Game actions: everything that reads or writes the database.
-import * as db from './db.js?v=202612011147';
-import * as T from './time.js?v=202612011147';
-import { promptsFor, swapRepeats, rollLetter, SPECIAL_CARDS, withSpecial, timerFor, promptCount } from './prompts.js?v=202612011147';
-import { flagKey, mergeKey, overrideKey, applyNames } from './scoring.js?v=202612011147';
-import { ASSISTED_PLAYERS } from './config.js?v=202612011147';
-import { PLAYTEST } from './mode.js?v=202612011147';
-import { revealTime, stillPlaying } from './reveal.js?v=202612011147';
-import { assembleDay, isOldLayout } from './daydoc.js?v=202612011147';
-import { token, uid, JOINED } from './auth.js?v=202612011147';
+import * as db from './db.js?v=202612090022';
+import * as T from './time.js?v=202612090022';
+import { promptsFor, swapRepeats, rollLetter, SPECIAL_CARDS, withSpecial, timerFor, promptCount, dayTheme, themeFor, FRIENDLY_LETTERS } from './prompts.js?v=202612090022';
+import { flagKey, mergeKey, overrideKey, applyNames } from './scoring.js?v=202612090022';
+import { ASSISTED_PLAYERS } from './config.js?v=202612090022';
+import { PLAYTEST } from './mode.js?v=202612090022';
+import { revealTime, stillPlaying } from './reveal.js?v=202612090022';
+import { assembleDay, isOldLayout } from './daydoc.js?v=202612090022';
+import { token, uid, JOINED } from './auth.js?v=202612090022';
 
 // Playtest data lives in its own collections so it never mixes with real games.
 const DAYS = PLAYTEST ? 'pt_days' : 'days';
@@ -205,14 +205,16 @@ export async function rollFor(today, rollerName) {
   const earlier = T.weekDays(wid).filter((d) => d !== today);
   const used = earlier.map((d) => days[d]?.letter).filter(Boolean);
   const special = SPECIAL_CARDS[today];
+  const theme = dayTheme(today);
   const deal = {
-    letter: special?.letter ?? rollLetter(used),
+    letter: special?.letter ?? theme?.letter ?? rollLetter(used, Math.random, theme ? FRIENDLY_LETTERS : undefined),
     prompts: special?.prompts?.length >= 5
       ? promptsFor(today, wid, T.weekdayIndex(today))
-      : swapRepeats(promptsFor(today, wid, T.weekdayIndex(today)), earlier.flatMap((d) => days[d]?.prompts ?? []), today),
+      : swapRepeats(promptsFor(today, wid, T.weekdayIndex(today)), earlier.flatMap((d) => days[d]?.prompts ?? []), today, themeFor(wid)?.prompts),
   };
   const day = { rolledBy: rollerName, rolledAt: Date.now() };
-  if (special?.title) { day.title = special.title; deal.title = special.title; }
+  const title = special?.title ?? theme?.title;
+  if (title) { day.title = title; deal.title = title; }
   return { day, deal };
 }
 
