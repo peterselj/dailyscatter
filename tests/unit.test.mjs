@@ -630,3 +630,20 @@ test('theme weeks: the note shows on the card; a special card on that day wins',
   assert.equal(dayTheme('2026-12-16')?.title, 'Sports week');
   assert.equal(dayTheme('2026-11-22'), null);
 });
+
+test('theme weeks: no themed prompt is also in the normal list, so none repeats around a theme week', () => {
+  const pool = new Set(PROMPTS.map((p) => p.toLowerCase()));
+  for (const t of THEMES.filter((x) => x.prompts)) {
+    const both = t.prompts.filter((p) => pool.has(p.toLowerCase()));
+    assert.deepEqual(both, [], `${t.title} shares prompts with PROMPTS`);
+  }
+});
+
+test('theme weeks: a mid-week swap stays on theme', () => {
+  const theme = themeFor('2026-12-14').prompts;
+  const wed = theme.slice(10, 15);
+  const fixed = swapRepeats(wed, [wed[2]], '2026-12-16', theme);
+  assert.notEqual(fixed[2], wed[2]);
+  assert.ok(theme.includes(fixed[2]), `got ${fixed[2]}`);
+  assert.equal(new Set(fixed).size, 5);
+});

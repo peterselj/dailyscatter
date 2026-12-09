@@ -1,6 +1,6 @@
 // The prompt pool, letters, and how a day's card is chosen.
 //
-import { TIMER_SECONDS } from './config.js?v=202612082124';
+import { TIMER_SECONDS } from './config.js?v=202612090022';
 
 // To add a special card (a birthday, a holiday), add an entry to SPECIAL_CARDS
 // keyed by date. Give it 5 prompts (or more for a long card, see below);
@@ -73,7 +73,12 @@ export const SPECIAL_CARDS = {
 // Every theme week rolls its letters from FRIENDLY_LETTERS only. Once the list
 // runs out, theme weeks become letter weeks, cycling through FRIENDLY_LETTERS,
 // until more themes are added at the end. A theme's prompts are saved day by
-// day as they're played, so edit only weeks that haven't started.
+// day as they're played, so edit only weeks that haven't started. Never remove,
+// reorder or swap the kind of a theme whose week has started: the normal list
+// counts past themed weeks, and changing them shifts every later week. Only
+// add new themes at the end.
+// Themed prompts must not also be in PROMPTS (the test checks), or they would
+// come up again in the weeks around the theme.
 // A good themed category still works for almost any letter: "Something you
 // throw", not "An NFL team".
 export const THEMES_START = '2026-12-14'; // a Monday
@@ -85,12 +90,12 @@ export const THEMES = [
     title: 'Sports week',
     note: 'Sports week! Every category this week is about sports.',
     prompts: [
-      'A sport', 'Something you yell at a game', 'A word about exercise', 'Something in a locker room', 'A reason a game gets cancelled',
-      'Sports equipment', 'A food at a ballpark', 'A famous athlete (any sport)', 'Something a referee does', 'A team mascot (real or made up)',
-      'Something at a gym', 'A team name (any sport)', 'Something you do to warm up', 'A sports injury', 'Something on a scoreboard',
-      'An Olympic event', 'Something at a football game', 'A nickname for a player', 'Something at a tailgate', 'Something that has a net',
-      'Something you win', 'A game kids play', 'Something a coach would say', 'A sports movie', 'Something sweaty',
-      'A winter activity', 'Something in a gym bag', 'A way to lose a game', 'Something a fan wears', 'A famous coach or manager',
+      'A sport played with a ball', 'A cheer or chant', 'Something that makes you sore', 'Something in a locker room', 'A reason a game gets cancelled',
+      'Something in a sporting goods store', 'Something sold at a stadium', "An athlete you'd want on your team", 'Something a referee does', 'A team mascot (real or made up)',
+      'A gym exercise or move', 'A city with a pro team', 'Something you do to warm up', 'A sports injury', 'Something on a scoreboard',
+      "Something you'd see at the Olympics", 'Something at a baseball game', 'A nickname for a player', 'Something at a tailgate', 'Something that has a net',
+      'Something you win', 'Something you get a trophy for', 'Something a coach would say', 'A sports movie', 'Something sweaty',
+      'Something on a ski slope', 'Something in a gym bag', 'A way to lose a game', 'Something a fan wears', 'A famous coach or manager',
       'Something at a pool', 'Something you do at halftime', 'A word for winning big', 'Something you throw', 'Something at a bowling alley',
     ],
   },
@@ -98,21 +103,21 @@ export const THEMES = [
     title: 'Wildlife week',
     note: 'Wildlife week! Every category this week is about animals and the outdoors.',
     prompts: [
-      'An animal', 'Something you find in the woods', 'A sound an animal makes', 'Something with stripes or spots', 'Something an animal eats',
-      'A bird', 'A sea creature', 'Something at the zoo', 'An animal you would not want as a pet', 'A place animals live',
-      'Something with a tail', 'An insect or bug', 'Something with wings', 'A word to describe a cat', "Something you'd see on a safari",
-      'A farm animal', 'A famous animal (real or fictional)', 'A name for a pet', 'A national park or wild place', 'An animal that would win a fight',
-      'Something found in the ocean', 'Something that stings or bites', 'A dog breed', 'Something you need to go camping', 'An animal on a sports logo',
-      'A reptile or amphibian', 'Something you pack for a hike', 'A cartoon animal', 'Something with claws, horns or antlers', "An animal that's fast",
-      'A fish or seafood', 'Something at a pet store', 'Something furry', 'Something in a backyard', "An animal you'd want to be",
+      'A wild animal', 'Something living in a forest', 'A sound an animal makes', 'Something with stripes or spots', 'Something an animal eats',
+      'A word to describe a bird', 'Something that lives in a lake or river', 'Something a zookeeper does', "An animal you'd run away from", 'A place animals live',
+      'Something with a shell', 'Something that crawls', 'Something with feathers', 'A word to describe a cat', "Something you'd see on a safari",
+      "A sound you'd hear on a farm", 'An animal in a movie', 'A name for a goldfish', 'A national park or wild place', 'An animal that would win a fight',
+      "Something you'd see snorkeling", "Something that's poisonous or venomous", 'A word to describe a dog', 'Something you need to go camping', 'An animal on a sports logo',
+      'Something slimy', 'Something you pack for a hike', 'A cartoon animal', 'Something with claws, horns or antlers', "An animal that's fast",
+      "Something you'd see at an aquarium", 'Something at a pet store', 'Something furry', 'Something in a backyard', "An animal you'd want to be",
     ],
   },
   { // 2027-02-08
     title: 'Winter week',
     note: 'Winter week! Every category this week is about the cold months.',
     prompts: [
-      'Something cold', 'Something you wear in winter', 'A word to describe snow', 'Something you bake', 'A hot drink',
-      'A winter activity', 'Something you do when it snows', 'Something that melts', 'Something at a ski lodge', 'A reason to stay inside',
+      'Something frozen', 'Something you put on before going outside', 'A word to describe snow', 'A warm dessert', 'A hot drink',
+      'A winter sport', 'Something you do when it snows', 'Something made of ice', 'Something at a ski lodge', 'A reason to stay inside',
       'Something you light', 'Something in a coat pocket', 'A soup or stew', "Something that's fluffy", "Something you'd find at a cabin",
       'Something you do by the fire', 'Something slippery', "Something that's white", 'Something you shovel or scrape', 'A cozy movie',
       'Something warm', 'Something you pack for a ski trip', "Something you'd see in a snowstorm", 'Something in a slow cooker', 'A place to go in winter',
@@ -345,10 +350,11 @@ const nextMonday = (w, weeks) => new Date(Date.parse(`${w}T12:00:00Z`) + weeks *
 
 // Safety net for when the list is edited mid-week: swap out any prompt that was
 // already played this week for one that wasn't. Same result on every phone.
-export function swapRepeats(prompts, usedThisWeek, seed) {
+// In a themed week, pass its prompts as `preferred` so spares stay on theme.
+export function swapRepeats(prompts, usedThisWeek, seed, preferred = []) {
   const used = new Set(usedThisWeek);
   if (!prompts.some((p) => used.has(p))) return prompts;
-  const spares = shuffled(PROMPTS, `spare:${seed}`).filter((p) => !used.has(p) && !prompts.includes(p));
+  const spares = [...shuffled(preferred, `spare:${seed}`), ...shuffled(PROMPTS, `spare:${seed}`)].filter((p) => !used.has(p) && !prompts.includes(p));
   return prompts.map((p) => (used.has(p) && spares.length ? spares.shift() : p));
 }
 

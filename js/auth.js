@@ -4,7 +4,7 @@
 //
 // The account lives in this phone's storage. If that's ever cleared, the phone
 // gets a new account and joins again with the family code, as before.
-import { FIREBASE } from './config.js?v=202612082124';
+import { FIREBASE } from './config.js?v=202612090022';
 
 const LOCAL = typeof location !== 'undefined' && ['localhost', '127.0.0.1'].includes(location.hostname);
 // Locally (tests), the mock server in tests/ answers instead.

@@ -628,7 +628,7 @@ try {
   await runUntil(fan.page, '.play .answers');
   const TL = (await fan.page.innerText('.play .letter-tile')).trim();
   assert.ok('BCDMPST'.includes(TL) && TL.length === 1, `friendly letter, got ${TL}`);
-  assert.match(await text(fan.page), /Something at a gym/);
+  assert.match(await text(fan.page), /A gym exercise or move/);
   await shot(fan.page, '19-theme-week-play');
   log(`Sports week: the note shows, the card deals sports prompts, and the letter (${TL}) is a friendly one`);
 
