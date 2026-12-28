@@ -3,6 +3,7 @@
 // plays a card, and a second phone can't see the answers until its own card is done.
 // Run: npm run test:live  (needs Java; downloads the emulators the first time)
 import { createRequire } from 'node:module';
+import { TEST_FAMILY_CODE } from './rules-codes.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from './server.mjs';
 
@@ -25,7 +26,7 @@ async function phone(name) {
   page.on('pageerror', (e) => errors.push(`${name}: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(`${name}: ${m.text()}`); });
   await page.goto('/');
-  await page.fill('#code', 'petersel');
+  await page.fill('#code', TEST_FAMILY_CODE);
   await page.click('text=Come on in');
   await page.fill('#name', name);
   await page.click('text=Let’s play');

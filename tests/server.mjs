@@ -2,6 +2,7 @@
 // Firestore REST API under /__mock/ (the app uses it automatically on localhost).
 // Run: node tests/server.mjs [port]   then open http://localhost:8080
 import http from 'node:http';
+import { configForTests } from './rules-codes.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -195,6 +196,7 @@ export function createServer() {
     try {
       let data = await fs.readFile(file);
       if (fakeVersion && file.endsWith('.html')) data = data.toString().replace(/\?v=[\w-]+/g, `?v=${fakeVersion}`);
+      if (file.endsWith(path.join('js', 'config.js'))) data = configForTests(data.toString());
       res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
       res.end(data);
     } catch {

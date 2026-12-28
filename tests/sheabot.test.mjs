@@ -11,8 +11,9 @@ const NOW = Date.parse('2026-11-12T15:00:00-05:00'); // Thursday 3pm Eastern
 const GROUP = '120363000000000000@g.us';
 const at = (hhmm, date = '2026-11-12') => Date.parse(`${date}T${hhmm}:00-05:00`);
 
-function world({ props = {}, docs = {}, gemini } = {}) {
-  const calls = { gemini: [], sent: [], settings: [], firestore: 0, auth: [], writes: [] };
+// `docs` is the family's database; `otherDocs` is every other project's, by project id.
+function world({ props = {}, docs: mainDocs = {}, otherDocs = {}, gemini } = {}) {
+  const calls = { gemini: [], sent: [], settings: [], firestore: 0, auth: [], writes: [], projects: [], authKeys: [] };
   const cache = new Map();
   const res = (code, body) => ({ getResponseCode: () => code, getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)) });
   const sandbox = {
@@ -28,12 +29,16 @@ function world({ props = {}, docs = {}, gemini } = {}) {
       const body = opts.payload ? JSON.parse(opts.payload) : null;
       if (url.includes('identitytoolkit.googleapis.com')) {
         calls.auth.push(url.split('accounts:')[1].split('?')[0]);
+        calls.authKeys.push(url.split('key=')[1]);
         return res(200, { idToken: 'bot-token', localId: 'bot1' });
       }
       if (url.includes('firestore.googleapis.com')) {
         calls.firestore++;
+        const project = url.match(/projects\/([^/]+)\//)[1];
+        calls.projects.push(project);
+        const docs = project === 'dailyscatter-f0771' ? mainDocs : (otherDocs[project] ?? {});
         const path = decodeURIComponent(url.split('/documents/')[1].split('?')[0]);
-        if (opts.method && opts.method !== 'get') { calls.writes.push({ method: opts.method, path, body, auth: opts.headers?.Authorization }); return res(200, {}); }
+        if (opts.method && opts.method !== 'get') { calls.writes.push({ method: opts.method, path, project, body, auth: opts.headers?.Authorization }); return res(200, {}); }
         if (path.split('/').length % 2 === 1) {
           const list = Object.entries(docs).filter(([k]) => k.startsWith(`${path}/`)).map(([k, v]) => ({ name: `x/documents/${k}`, fields: encFields(v) }));
           return res(200, { documents: list });
@@ -224,4 +229,66 @@ test('sheabotConnect points GREEN-API at the web app; sheabotDisconnect turns it
   assert.equal(w.calls.settings[1].incomingWebhook, 'no');
   assert.throws(() => world({ props: { WEBAPP_URL: 'https://script.test/dev' } }).sandbox.sheabotConnect(), /ending in \/exec/);
   assert.throws(() => world({ props: { GEMINI_API_KEY: '' } }).sandbox.sheabotConnect(), /GEMINI_API_KEY/);
+});
+
+// --- A second group on the same bot number (SHEA.GROUPS) ---------------------
+
+const PALS = '120363111111111111@g.us';
+const PALS_DOCS = {
+  'players/ian': { name: 'Ian' }, 'players/alex': { name: 'Alex' },
+  'meta/family': { members: ['ian', 'alex', 'sebby'] },
+  'days/2026-11-11': { letter: 'B', prompts: ['A movie star', 'A food', 'A city', 'A game', 'A job'], cards: {
+    ian: card('Ian', at('10:00', '2026-11-11'), ['Bruce Lee', 'Bagel', 'Boston', 'Boggle', 'Baker']),
+    alex: card('Alex', at('11:00', '2026-11-11'), ['Brad Pitt', 'Bread', 'Berlin', 'Bingo', 'Barber']),
+  } },
+};
+const palsWorld = (extra = {}) => {
+  const w = world({ docs: DOCS, props: { FAMILY_CODE: 'family code', ADMIN_CODE: 'family admin', WHATSAPP_CHAT_ID_PALS: PALS, FAMILY_CODE_PALS: 'Pals Code', ADMIN_CODE_PALS: 'pals admin', ...extra.props } });
+  w.sandbox.SHEA.GROUPS[0].PROJECT_ID = 'pals-project';
+  w.sandbox.SHEA.GROUPS[0].FIREBASE_KEY = 'pals-key';
+  return w;
+};
+
+test('a second group is answered from its own game, in its own chat, with its own codes', () => {
+  const w = world({ docs: DOCS, otherDocs: { 'pals-project': PALS_DOCS }, props: { FAMILY_CODE: 'family code', ADMIN_CODE: 'family admin', WHATSAPP_CHAT_ID_PALS: PALS, FAMILY_CODE_PALS: ' Pals Code ', ADMIN_CODE_PALS: 'pals admin', SHEABOT_STYLE: 'Be tough on puns.' } });
+  w.sandbox.SHEA.GROUPS[0].PROJECT_ID = 'pals-project';
+  w.sandbox.SHEA.GROUPS[0].FIREBASE_KEY = 'pals-key';
+  assert.equal(w.post(hook('Sheabot, is Bruce Lee a movie star?', { chat: PALS, id: 'P1' })), 'answered');
+  const g = w.calls.gemini[0];
+  assert.match(g.question, /What the group can see right now/);
+  assert.match(g.question, /Yesterday \(2026-11-11\), letter B:\n1\. A movie star — Alex: Brad Pitt; Ian: Bruce Lee/);
+  assert.ok(!/Fluffernutter|Zachary|Josh: Fruit salad/.test(g.question), 'nothing from the family\'s game');
+  assert.match(g.system, /the judge for a group of friends's daily/);
+  assert.match(g.system, /guest judge/);
+  assert.ok(!/Lois|Kenny|Mom and Dad/.test(g.system), 'the family\'s persona stays home');
+  assert.ok(!g.system.includes('Be tough on puns'), 'and so do the family\'s extra instructions');
+  assert.deepEqual([...new Set(w.calls.projects)], ['pals-project'], 'only the pals\' database was touched');
+  assert.deepEqual([...new Set(w.calls.authKeys)], ['pals-key']);
+  const join = w.calls.writes.find((x) => x.method === 'patch');
+  assert.equal(join.body.fields.code.stringValue, 'pals code');
+  assert.equal(join.body.fields.adminCode.stringValue, 'pals admin');
+  assert.deepEqual(w.calls.sent, [{ chatId: PALS, message: '✅ Legit. A sandwich is a sandwich.', quotedMessageId: 'P1' }]);
+});
+
+test('the family\'s chat still gets the family\'s game when a second group is set up', () => {
+  const w = palsWorld();
+  w.post(hook('Sheabot, rule on fruit salad', { chat: PALS, id: 'P1' })); // a pals question first...
+  w.post(hook('Sheabot, rule on fruit salad', { id: 'F1' }));             // ...must not stick
+  const g = w.calls.gemini[1];
+  assert.match(g.question, /What the family can see right now/);
+  assert.match(g.question, /Josh: Fruit salad; Zachary: Fluffernutter/);
+  assert.match(g.system, /the judge for a family's daily/);
+  assert.match(g.system, /Lois and Kenny/);
+  assert.equal(w.calls.projects.at(-1), 'dailyscatter-f0771');
+  assert.equal(w.calls.writes.filter((x) => x.method === 'patch').at(-1).body.fields.code.stringValue, 'family code');
+  assert.equal(w.calls.sent.at(-1).chatId, GROUP);
+});
+
+test('a second group with no chat id is off, and each group naps on its own', () => {
+  let w = world({ docs: DOCS });
+  assert.equal(w.post(hook('Sheabot?', { chat: PALS })), 'ignored');
+  w = palsWorld();
+  for (let i = 1; i <= 30; i++) assert.equal(w.post(hook('Sheabot?', { chat: PALS, id: `P${i}` })), 'answered');
+  assert.equal(w.post(hook('Sheabot?', { chat: PALS, id: 'P31' })), 'rate limited');
+  assert.equal(w.post(hook('Sheabot?', { id: 'F1' })), 'answered', 'the family isn\'t napped by the pals');
 });

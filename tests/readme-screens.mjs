@@ -2,6 +2,7 @@
 // realistic answers, on the local fake database.
 // Run: npm run screens   (needs Playwright and Python's Pillow)
 import { createRequire } from 'node:module';
+import { TEST_FAMILY_CODE } from './rules-codes.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from './server.mjs';
@@ -52,7 +53,7 @@ await ctx.clock.install({ time: ET('2026-11-05', '08:30') });
 const page = await ctx.newPage();
 const snap = async (name) => { await page.waitForTimeout(350); await page.evaluate(() => document.querySelector('.confetti')?.remove()); await page.screenshot({ path: `${OUT}${name}.png` }); };
 await page.goto('/');
-await page.fill('#code', 'petersel');
+await page.fill('#code', TEST_FAMILY_CODE);
 await page.click('text=Come on in');
 await page.click('.chip[data-name="Sam"]');
 await page.waitForSelector('[data-act=start]');

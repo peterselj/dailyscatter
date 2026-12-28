@@ -29,7 +29,7 @@ It sends through [GREEN-API](https://green-api.com), which links a WhatsApp numb
    - Repository access: **Only select repositories** → `dailyscatter`.
    - Permissions → Repository permissions → **Actions: Read and write**. Nothing else.
    - Generate it and copy the token.
-2. **Make the script:** go to script.google.com → **New project**. Name it "Daily Scatter clock", delete what's there, and paste in the contents of `tools/apps-script-trigger.gs`. If this is your own copy of the game, change `REPO` at the top to your GitHub `owner/repo`. Click Save.
+2. **Make the script:** go to script.google.com → **New project**. Name it "Daily Scatter clock", delete what's there, and paste in the contents of `tools/apps-script-trigger.gs`. If this is your own copy of the game, change `REPOS` at the top to your GitHub `owner/repo`. (One clock can start the job for several copies: list each repo, and give the token in step 1 access to all of them.) Click Save.
 3. **Store the token in the script:** ⚙︎ Project Settings → Script Properties → **Add script property**. Property `GITHUB_TOKEN`, value: the token. Save.
 4. **Test it:** back in the Editor, pick `pokeDailyScatter` in the toolbar and click **Run**, then approve the permissions Google asks for. It should finish with no error, and a new "Post results to WhatsApp" run should appear on GitHub's Actions tab.
 5. **Start the timer:** ⏰ Triggers → **Add Trigger** → function `pokeDailyScatter`, event source **Time-driven**, **Minutes timer**, **Every 10 minutes** → Save.

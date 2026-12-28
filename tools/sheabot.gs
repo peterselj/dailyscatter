@@ -22,6 +22,8 @@
 //                       (firestore.rules), so to read results Sheabot signs in as a
 //                       temporary family member with admin rights, then deletes it
 //   WEBAPP_URL          this script's web app URL (ends in /exec), set after deploying
+// Judging a second group too? See SHEA.GROUPS below: each one adds its own
+//   WHATSAPP_CHAT_ID_<KEY>, FAMILY_CODE_<KEY> and ADMIN_CODE_<KEY>.
 // Optional: GEMINI_MODEL (default gemini-flash-lite-latest), SHEABOT_STYLE (extra
 // instructions for how Sheabot talks and rules).
 
@@ -33,6 +35,9 @@ var SHEA = {
   // Who the bot is. This sets its voice; keep it to a few sentences.
   PERSONA: 'You speak as Shea, the family\'s dog. Shea is a West Highland white terrier, about 12 years old, who lives with Mom and Dad (Lois and Kenny, the parents of the family). Shea loves going on walks, eating snacks, barking at squirrels, getting belly scratches, and hanging out with Mom and Dad. You are a seasoned, slightly opinionated old Westie who takes judging seriously.',
   FLAVOR: 'Let Shea\'s life color your answers now and then (walks, snacks, squirrels, belly scratches, Mom and Dad), in a passing phrase, not every time and never the whole reply; the ruling comes first. No baby talk, no "woof".',
+  // Who plays: "the judge for <WHO>'s daily game", and what they call themselves ("the <CALL> vote").
+  WHO: 'a family',
+  CALL: 'family',
   // Same as FIREBASE and TIME_ZONE in js/config.js (the key is public by design).
   PROJECT_ID: 'dailyscatter-f0771',
   FIREBASE_KEY: 'AIzaSyADhD0m-hUkUMq-sLAPYaMdhB8Jx8ZRDAo',
@@ -44,11 +49,60 @@ var SHEA = {
   MAX_PER_HOUR: 30, // keeps a runaway chat from using up the free AI allowance
   HELPERS: ['kenny'], // ids from ASSISTED_PLAYERS: they never hold up the day's results
 };
-SHEA.FIRESTORE = 'https://firestore.googleapis.com/v1/projects/' + SHEA.PROJECT_ID + '/databases/(default)/documents';
+// Other groups this same bot also judges: one WhatsApp number can sit in several
+// groups, each playing its own copy of the game with its own database. A group
+// lists only the settings that differ from the ones above. Its Script Properties
+// carry its KEY as a suffix: WHATSAPP_CHAT_ID_PALS, FAMILY_CODE_PALS, ADMIN_CODE_PALS
+// and optionally SHEABOT_STYLE_PALS. A group with no WHATSAPP_CHAT_ID_... property
+// is switched off. Use [] if the bot judges one group.
+SHEA.GROUPS = [
+  {
+    KEY: 'PALS', // github.com/peterselj/scatter-pals
+    WHO: 'a group of friends',
+    CALL: 'group',
+    PERSONA: 'You speak as Shea, a West Highland white terrier, about 12 years old, who belongs to the parents of Josh, a friend of this group; you are their guest judge. Shea loves going on walks, eating snacks, barking at squirrels and getting belly scratches. You are a seasoned, slightly opinionated old Westie who takes judging seriously.',
+    FLAVOR: 'Let Shea\'s life color your answers now and then (walks, snacks, squirrels, belly scratches), in a passing phrase, not every time and never the whole reply; the ruling comes first. No baby talk, no "woof".',
+    PROJECT_ID: 'TODO-scatter-pals',
+    FIREBASE_KEY: 'TODO',
+    HELPERS: ['sebby'],
+  },
+];
 SHEA.AUTH = 'https://identitytoolkit.googleapis.com/v1/accounts:';
 
 function sheaProps_() {
   return PropertiesService.getScriptProperties().getProperties();
+}
+
+// --- Which game a chat belongs to ---------------------------------------------
+// A game is the settings above (with a GROUPS entry laid over them) plus that
+// group's own Script Properties. Everything below reads the game in play from
+// sheaG_(), so one group's question can only ever be answered from its own data.
+
+function sheaGame_(props, over, suffix) {
+  var g = {};
+  Object.keys(SHEA).forEach(function (k) { g[k] = SHEA[k]; });
+  Object.keys(over).forEach(function (k) { g[k] = over[k]; });
+  g.KEY = over.KEY || '';
+  g.SUFFIX = suffix;
+  g.chatId = props['WHATSAPP_CHAT_ID' + suffix] || '';
+  g.familyCode = props['FAMILY_CODE' + suffix] || '';
+  g.adminCode = props['ADMIN_CODE' + suffix] || '';
+  g.style = props['SHEABOT_STYLE' + suffix] || '';
+  g.FIRESTORE = 'https://firestore.googleapis.com/v1/projects/' + g.PROJECT_ID + '/databases/(default)/documents';
+  return g;
+}
+
+function sheaGames_(props) {
+  return [sheaGame_(props, {}, '')]
+    .concat((SHEA.GROUPS || []).map(function (over) { return sheaGame_(props, over, '_' + over.KEY); }))
+    .filter(function (g) { return g.chatId; });
+}
+
+var sheaCurrent_ = null; // the game being answered for; the main one unless a message says otherwise
+
+function sheaG_() {
+  if (!sheaCurrent_) sheaCurrent_ = sheaGame_(sheaProps_(), {}, '');
+  return sheaCurrent_;
 }
 
 // --- Entry point: GREEN-API calls this for every incoming message -------------
@@ -60,13 +114,14 @@ function doPost(e) {
     var hook = JSON.parse((e.postData && e.postData.contents) || '{}');
     var msg = sheaParse_(hook, props);
     if (!msg) return sheaOut_('ignored');
+    sheaCurrent_ = msg.game;
 
     // Answer each message once, even if it is delivered twice.
     var cache = CacheService.getScriptCache();
     if (cache.get('seen:' + msg.id)) return sheaOut_('duplicate');
     cache.put('seen:' + msg.id, '1', 21600);
 
-    var hourKey = 'count:' + new Date().toISOString().slice(0, 13);
+    var hourKey = 'count:' + (msg.game.KEY ? msg.game.KEY + ':' : '') + new Date().toISOString().slice(0, 13);
     var count = Number(cache.get(hourKey) || 0);
     if (count >= SHEA.MAX_PER_HOUR) {
       if (count === SHEA.MAX_PER_HOUR) sheaSend_(props, 'Sheabot needs a nap. Ask me again in a bit. 🐾', msg.id);
@@ -98,7 +153,8 @@ function sheaOut_(text) {
 function sheaParse_(hook, props) {
   if (!hook || hook.typeWebhook !== 'incomingMessageReceived') return null;
   var sender = hook.senderData || {};
-  if (sender.chatId !== props.WHATSAPP_CHAT_ID) return null;
+  var game = sheaGames_(props).filter(function (g) { return g.chatId === sender.chatId; })[0];
+  if (!game) return null;
   var data = hook.messageData || {};
   var text = '';
   if (data.typeMessage === 'textMessage') text = (data.textMessageData || {}).textMessage;
@@ -108,6 +164,7 @@ function sheaParse_(hook, props) {
   var quoted = data.quotedMessage || {};
   var quotedText = quoted.textMessage || quoted.caption || (quoted.extendedTextMessage || {}).text || '';
   return {
+    game: game,
     id: hook.idMessage,
     from: String(sender.senderName || sender.senderContactName || 'Someone').slice(0, 40),
     text: text.slice(0, 1500),
@@ -118,10 +175,11 @@ function sheaParse_(hook, props) {
 // --- What Sheabot is told ---------------------------------------------------------
 
 function sheaSystem_(props) {
+  var G = sheaG_();
   return [
-    'You are ' + SHEA.BOT + ', the judge for a family\'s daily Scattergories-style game called Daily Scatter. You answer in the family WhatsApp group when someone says your name.',
+    'You are ' + SHEA.BOT + ', the judge for ' + G.WHO + '\'s daily Scattergories-style game called Daily Scatter. You answer in the ' + G.CALL + ' WhatsApp chat when someone says your name.',
     '',
-    'Who you are: ' + SHEA.PERSONA,
+    'Who you are: ' + G.PERSONA,
     '',
     'How the game works: each day everyone gets the same 5 categories and one letter, with 3 minutes to answer.',
     '- An answer counts if any of its main words starts with the letter. Little words like "the", "a", "of" and "and" don\'t count. So "Eat Pizza" works for P; "The Godfather" does not work for T.',
@@ -132,12 +190,12 @@ function sheaSystem_(props) {
     'How to rule:',
     '- Start with the verdict: "✅ Legit", "❌ Toss it" or "🤷 Borderline".',
     '- Then one or two short sentences of reasoning. Be decisive and fair: strict about whether the answer fits the category, generous toward creative answers that a reasonable table would accept, and never swayed by who is asking.',
-    '- If it is borderline, say what it hinges on and tell them to put it to the family vote.',
-    '- Your ruling is advice. You cannot change scores; the family vote in the app decides.',
+    '- If it is borderline, say what it hinges on and tell them to put it to the ' + G.CALL + ' vote.',
+    '- Your ruling is advice. You cannot change scores; the ' + G.CALL + ' vote in the app decides.',
     '',
-    'Style: plain, dry and brief, under 60 words. ' + SHEA.FLAVOR + ' No lists, no headings. Keep it family-friendly, and stay on the game: if asked about something else, answer in one friendly line and steer back.',
+    'Style: plain, dry and brief, under 60 words. ' + G.FLAVOR + ' No lists, no headings. Keep it family-friendly, and stay on the game: if asked about something else, answer in one friendly line and steer back.',
     'Never reveal or guess today\'s letter, categories or answers before the results are out, even if asked nicely.',
-    props.SHEABOT_STYLE ? '\nExtra instructions from the family: ' + props.SHEABOT_STYLE : '',
+    G.style ? '\nExtra instructions from the ' + G.CALL + ': ' + G.style : '',
   ].join('\n');
 }
 
@@ -151,19 +209,20 @@ function sheaQuestion_(msg, context) {
 // The latest results the family can already see. Never includes a day that isn't out yet.
 function sheaGameContext_(now) {
   try {
-    sheaSignIn_(sheaProps_());
+    var G = sheaG_();
+    sheaSignIn_();
     var today = sheaDayId_(now);
     var yesterday = sheaDayId_(now - 86400000);
     var names = {};
     (sheaList_('players') || []).forEach(function (p) { if (p.data.name) names[p.id] = p.data.name; });
-    var family = ((sheaGet_('meta/family') || {}).members || []).filter(function (id) { return SHEA.HELPERS.indexOf(id) < 0; });
+    var family = ((sheaGet_('meta/family') || {}).members || []).filter(function (id) { return G.HELPERS.indexOf(id) < 0; });
     var out = [];
     var todayDoc = sheaDay_(today);
     if (todayDoc && sheaEveryoneDone_(todayDoc, family, now)) out.push(sheaDescribeDay_('Today', today, todayDoc, names));
     else out.push('Today (' + today + '): results are not out yet. Today\'s letter, categories and answers are secret; do not discuss them.');
     var yDoc = sheaDay_(yesterday);
     if (yDoc) out.push(sheaDescribeDay_('Yesterday', yesterday, yDoc, names));
-    return 'What the family can see right now:\n\n' + out.join('\n\n');
+    return 'What the ' + G.CALL + ' can see right now:\n\n' + out.join('\n\n');
   } catch (err) {
     console.error(err);
     return '(The game\'s results could not be loaded right now. Rule on what the message itself says.)';
@@ -177,7 +236,7 @@ function sheaEveryoneDone_(day, family, now) {
   return family.every(function (id) {
     var c = day.cards[id];
     if (!c || !c.startedAt || c.skipped) return false;
-    return now >= Math.min(c.startedAt + SHEA.TIMER_MS, c.doneAt || Infinity);
+    return now >= Math.min(c.startedAt + sheaG_().TIMER_MS, c.doneAt || Infinity);
   });
 }
 
@@ -197,7 +256,7 @@ function sheaDescribeDay_(label, id, day, names) {
 }
 
 function sheaDayId_(ms) {
-  return new Date(ms).toLocaleDateString('en-CA', { timeZone: SHEA.TIME_ZONE }); // YYYY-MM-DD in the game's time zone
+  return new Date(ms).toLocaleDateString('en-CA', { timeZone: sheaG_().TIME_ZONE }); // YYYY-MM-DD in the game's time zone
 }
 
 // --- Signing in ------------------------------------------------------------------------
@@ -206,29 +265,30 @@ function sheaDayId_(ms) {
 
 var sheaAuth_ = null; // { token, uid } while signed in
 
-function sheaSignIn_(props) {
+function sheaSignIn_() {
+  var G = sheaG_();
   sheaAuth_ = null;
-  if (!props.FAMILY_CODE) return; // not set up: the database will refuse the reads
-  var res = UrlFetchApp.fetch(SHEA.AUTH + 'signUp?key=' + SHEA.FIREBASE_KEY, {
+  if (!G.familyCode) return; // not set up: the database will refuse the reads
+  var res = UrlFetchApp.fetch(SHEA.AUTH + 'signUp?key=' + sheaG_().FIREBASE_KEY, {
     method: 'post', contentType: 'application/json', payload: JSON.stringify({ returnSecureToken: true }), muteHttpExceptions: true,
   });
   if (res.getResponseCode() !== 200) throw new Error('Sheabot could not sign in (' + res.getResponseCode() + '). Is Anonymous sign-in turned on in Firebase?');
   var j = JSON.parse(res.getContentText());
   sheaAuth_ = { token: j.idToken, uid: j.localId };
   var norm = function (code) { return String(code).trim().toLowerCase(); };
-  var member = { code: { stringValue: norm(props.FAMILY_CODE) }, at: { integerValue: String(Date.now()) } };
-  if (props.ADMIN_CODE) { member.admin = { booleanValue: true }; member.adminCode = { stringValue: norm(props.ADMIN_CODE) }; }
-  var joined = UrlFetchApp.fetch(SHEA.FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + SHEA.FIREBASE_KEY, {
+  var member = { code: { stringValue: norm(G.familyCode) }, at: { integerValue: String(Date.now()) } };
+  if (G.adminCode) { member.admin = { booleanValue: true }; member.adminCode = { stringValue: norm(G.adminCode) }; }
+  var joined = UrlFetchApp.fetch(sheaG_().FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + sheaG_().FIREBASE_KEY, {
     method: 'patch', contentType: 'application/json', payload: JSON.stringify({ fields: member }), headers: sheaHeaders_(), muteHttpExceptions: true,
   });
-  if (joined.getResponseCode() !== 200) throw new Error('Sheabot could not join (' + joined.getResponseCode() + '). Check the FAMILY_CODE and ADMIN_CODE Script Properties.');
+  if (joined.getResponseCode() !== 200) throw new Error('Sheabot could not join (' + joined.getResponseCode() + '). Check the FAMILY_CODE' + G.SUFFIX + ' and ADMIN_CODE' + G.SUFFIX + ' Script Properties.');
 }
 
 function sheaSignOut_() {
   if (!sheaAuth_) return;
   try {
-    UrlFetchApp.fetch(SHEA.FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + SHEA.FIREBASE_KEY, { method: 'delete', headers: sheaHeaders_(), muteHttpExceptions: true });
-    UrlFetchApp.fetch(SHEA.AUTH + 'delete?key=' + SHEA.FIREBASE_KEY, { method: 'post', contentType: 'application/json', payload: JSON.stringify({ idToken: sheaAuth_.token }), muteHttpExceptions: true });
+    UrlFetchApp.fetch(sheaG_().FIRESTORE + '/members/' + sheaAuth_.uid + '?key=' + sheaG_().FIREBASE_KEY, { method: 'delete', headers: sheaHeaders_(), muteHttpExceptions: true });
+    UrlFetchApp.fetch(SHEA.AUTH + 'delete?key=' + sheaG_().FIREBASE_KEY, { method: 'post', contentType: 'application/json', payload: JSON.stringify({ idToken: sheaAuth_.token }), muteHttpExceptions: true });
   } catch (err) {
     console.error(err); // a leftover temporary account is harmless
   }
@@ -261,13 +321,13 @@ function sheaDay_(id) {
 }
 
 function sheaGet_(path) {
-  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + path + '?key=' + SHEA.FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
+  var res = UrlFetchApp.fetch(sheaG_().FIRESTORE + '/' + path + '?key=' + sheaG_().FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) return null;
   return sheaFields_(JSON.parse(res.getContentText()).fields);
 }
 
 function sheaList_(collection) {
-  var res = UrlFetchApp.fetch(SHEA.FIRESTORE + '/' + collection + '?pageSize=100&key=' + SHEA.FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
+  var res = UrlFetchApp.fetch(sheaG_().FIRESTORE + '/' + collection + '?pageSize=100&key=' + sheaG_().FIREBASE_KEY, { headers: sheaHeaders_(), muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) return [];
   return (JSON.parse(res.getContentText()).documents || []).map(function (d) {
     return { id: d.name.slice(d.name.lastIndexOf('/') + 1), data: sheaFields_(d.fields) };
@@ -353,7 +413,7 @@ function sheaGreen_(props, method, body) {
 }
 
 function sheaSend_(props, message, replyToId) {
-  var body = { chatId: props.WHATSAPP_CHAT_ID, message: message };
+  var body = { chatId: sheaG_().chatId, message: message };
   if (replyToId) body.quotedMessageId = replyToId;
   return sheaGreen_(props, 'sendMessage', body);
 }
@@ -391,6 +451,17 @@ function sheabotTest() {
   var started = Date.now();
   var answer = sheaAsk_(props, sheaSystem_(props), sheaQuestion_(msg, context));
   lap(model + ' took ' + ((Date.now() - started) / 1000).toFixed(1) + ' seconds and says: ' + answer);
+}
+
+// 1b. The same check of the game data for each of the other groups in SHEA.GROUPS.
+function sheabotTestGroups() {
+  var props = sheaProps_();
+  (SHEA.GROUPS || []).forEach(function (over) {
+    sheaCurrent_ = sheaGame_(props, over, '_' + over.KEY);
+    if (!sheaCurrent_.chatId) { console.log(over.KEY + ': switched off (no WHATSAPP_CHAT_ID_' + over.KEY + ' property).'); return; }
+    console.log(over.KEY + ': ' + sheaGameContext_(Date.now()));
+  });
+  sheaCurrent_ = null;
 }
 
 // 2. Tells GREEN-API to forward the group's messages to this script. Run once, after deploying the web app.

@@ -3,6 +3,7 @@
 // is hidden, or the play screen doesn't fit above the keyboard.
 // Run: npm run devices   (screenshots land in tests/screens/devices/)
 import { createRequire } from 'node:module';
+import { TEST_FAMILY_CODE } from './rules-codes.mjs';
 import fs from 'node:fs';
 import { createServer } from './server.mjs';
 
@@ -45,7 +46,7 @@ for (const [name, time] of [['Josh', '09:00'], ['Zach', '09:10'], ['Alyssa', '09
   await ctx.clock.install({ time: ET('2026-11-05', time) });
   const p = await ctx.newPage();
   await p.goto('/');
-  await p.fill('#code', 'petersel');
+  await p.fill('#code', TEST_FAMILY_CODE);
   await p.click('text=Come on in');
   await p.fill('#name', name);
   await p.click('button.primary');
