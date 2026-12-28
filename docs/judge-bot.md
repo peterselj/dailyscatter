@@ -25,6 +25,14 @@ It knows the house rules and the results the family can already see (yesterday's
 
 **Making it yours:** the settings block at the top of `tools/sheabot.gs` holds the bot's name, the pattern that spots its name in a message, its persona, and your Firebase project and time zone. Change those to match your `js/config.js`. In this family it's Shea, the parents' Westie.
 
+**A second group on the same bot:** one bot number can judge more than one group, each playing its own copy of the game (its own repo and Firebase project). The family's script does this for `peterselj/scatter-pals`.
+1. Add the bot's WhatsApp account to the other group. (GREEN-API's free plan lets one number use 3 chats, so the family group, a test group and one more is the limit.)
+2. In `tools/sheabot.gs`, give the group an entry in `SHEA.GROUPS`: a short `KEY` (like `PALS`), its copy's `PROJECT_ID` and `FIREBASE_KEY`, its helper players, and a persona if the family's doesn't fit.
+3. Add Script Properties with the key as a suffix: `WHATSAPP_CHAT_ID_PALS`, `FAMILY_CODE_PALS`, `ADMIN_CODE_PALS` (and `SHEABOT_STYLE_PALS` if you want). Without the chat id the group stays off.
+4. Paste the script in again and deploy a **New version** (see below). Run `sheabotTestGroups` to check it can read that group's results.
+
+Each group is answered only from its own game, in its own chat, and has its own 30-an-hour limit.
+
 **Good to know:**
 - **Changing how it talks or rules:** add a Script Property `SHEABOT_STYLE` with extra instructions, like "Be tougher on puns." No redeploy needed.
 - **After editing the script itself:** Deploy → Manage deployments → ✎ → Version: **New version** → Deploy. The URL stays the same.
