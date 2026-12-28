@@ -2,6 +2,7 @@
 // against the local mock database, with a controlled clock.
 // Run: node tests/e2e.mjs   (screenshots land in tests/screens/)
 import { createRequire } from 'node:module';
+import { TEST_FAMILY_CODE, TEST_ADMIN_CODE } from './rules-codes.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createServer } from './server.mjs';
@@ -34,7 +35,7 @@ async function player(label, time, path = '/', state) {
 }
 
 async function join(page, name, { existing = false } = {}) {
-  await page.fill('#code', 'petersel');
+  await page.fill('#code', TEST_FAMILY_CODE);
   await page.click('text=Come on in');
   if (existing) await page.click(`.chip[data-name="${name}"]`);
   else { await page.fill('#name', name); await page.click('text=Let’s play'); }
@@ -368,7 +369,7 @@ try {
   await josh.page.click('[data-form=admin] button');
   await josh.page.waitForSelector('#toast.show');
   assert.match(await josh.page.innerText('#toast'), /Wrong admin code/);
-  await josh.page.fill('[data-form=admin] input', 'Olerud');
+  await josh.page.fill('[data-form=admin] input', TEST_ADMIN_CODE);
   await josh.page.click('[data-form=admin] button');
   await josh.page.waitForSelector('#sheet:not(.open)', { state: 'attached' });
   await josh.page.goto('/#/');
@@ -437,7 +438,7 @@ try {
   // --- Day 2 (Fri): Kenny sits out from his own page; two people roll at once.
   console.log('Day 2 (Fri Nov 6)');
   const kenny = await player('kenny-page', ET('07:00', '2026-11-06'), '/kenny.html');
-  await kenny.page.fill('#code', 'petersel');
+  await kenny.page.fill('#code', TEST_FAMILY_CODE);
   await kenny.page.click('text=Come on in');
   await kenny.page.waitForSelector('.card.hero');
   await shot(kenny.page, '13-kenny-page');
@@ -535,7 +536,7 @@ try {
     origins: [{ origin: BASE, localStorage: [{ name: 'ds.fam', value: 'true' }, { name: 'ds.me', value: JSON.stringify({ id: 'zach', name: 'Zachary' }) }] }],
   });
   await before.page.waitForSelector('#code');
-  await before.page.fill('#code', 'petersel');
+  await before.page.fill('#code', TEST_FAMILY_CODE);
   await before.page.click('text=Come on in');
   await before.page.waitForSelector('.main .card');
   assert.equal(await before.page.$('#name'), null, 'no name screen: it already knew who it was');
